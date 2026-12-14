@@ -548,15 +548,17 @@ class HardwareHelpersTest(unittest.TestCase):
             return kind, payload
 
         td = SimpleNamespace(Daemon=Daemon, read_msg=read, log=Mock())
-        hw.trace_connections(td)
+        hw.trace_connections(td, all_acks=True)
         daemon = td.Daemon()
-        hello, ack = ("H", b"", False), ("A", bytes(12), False)
+        hello, ack = ("H", b"", False), ("A", struct.pack("<QI", 1234, 0), False)
         daemon.handle_client(iter([hello, ("A", bytes(12), True), ack]))
         daemon.handle_client(iter([hello, ack, ack]))
         self.assertEqual(td.log.info.call_args_list, [
             call("%s%d", hw.CONNECTION, 1),
             call("%s%d", hw.CONNECTION, 2),
             call("%s%d", hw.DECODER_ACK, 2),
+            call("%s%d capture_us=%d", hw.STREAM_ACK, 2, 1234),
+            call("%s%d capture_us=%d", hw.STREAM_ACK, 2, 1234),
         ])
 
     def test_forced_x264_requires_backend_then_decoder_ack_before_owner_verdict(self):
@@ -594,15 +596,19 @@ class HardwareHelpersTest(unittest.TestCase):
         td = hw.daemon_module()
         mask = 1 << td.CODEC_IDS["hevc"]
         log = Path("hevc-refusal.log")
-        start = f"{hw.CONNECTION}1\n{hw.DECODER_ACK}1\n{hw.STREAM_ACK}1\n"
+        start = f"{hw.CONNECTION}1\n{hw.DECODER_ACK}1\n{hw.STREAM_ACK}1 capture_us=80\n"
         refusal = f"rejected connection: no common video codec (tablet mask 0x{mask:x}; x264: h264)\n"
-        ack = f"{hw.STREAM_ACK}1\n"
-        for reply, suffix, error in (
-            (b"", refusal + ack * 2, None),
-            (b"C", refusal + ack * 2, "did not close"),
-            (b"", ack * 2, "rejected connection"),
-            (b"", refusal + f"{hw.CONNECTION}3\n{hw.STREAM_ACK}3\n" * 2, "decoder ACK on connection 1"),
-            (b"", refusal + ack, "decoder ACK on connection 1"),
+        fresh = f"{hw.STREAM_ACK}1 capture_us=101\n{hw.STREAM_ACK}1 capture_us=102\n"
+        queued = f"{hw.STREAM_ACK}1 capture_us=99\n{hw.STREAM_ACK}1 capture_us=100\n"
+        for initial, reply, suffix, error in (
+            (start, b"", refusal + queued + fresh, None),
+            (start, b"C", refusal + fresh, "did not close"),
+            (start, b"", fresh, "rejected connection"),
+            (start, b"", refusal + f"{hw.CONNECTION}3\n{hw.STREAM_ACK}3 capture_us=101\n" * 2,
+             "decoder ACK on connection 1"),
+            (start, b"", refusal + queued + fresh.splitlines()[0] + "\n", "decoder ACK on connection 1"),
+            (start, b"", refusal + queued, "decoder ACK on connection 1"),
+            (f"{hw.CONNECTION}1\n", b"", refusal + fresh, "first decoder ACK"),
         ):
             with self.subTest(reply=reply, suffix=suffix):
                 ctx = Mock(spec=hw.CheckSession)
@@ -612,20 +618,26 @@ class HardwareHelpersTest(unittest.TestCase):
                 synthetic.recv.return_value = reply
 
                 def wait(_log, pattern, offset=0, **_kwargs):
-                    text = start if not synthetic.sendall.called else start + suffix
+                    text = initial if not synthetic.sendall.called else initial + suffix
                     if found := re.search(pattern, text[offset:]):
                         return found
                     raise OSError(pattern)
 
                 ctx.wait.side_effect = wait
                 with patch.object(hw, "connect_peer", return_value=nullcontext(synthetic)) as connect, \
-                        patch.object(hw, "launch_app"), patch.object(hw, "read_log", return_value=start):
+                        patch.object(hw, "launch_app"), patch.object(hw, "read_log", return_value=initial), \
+                        patch.object(hw.time, "monotonic_ns", return_value=100_000):
                     if error:
                         with self.assertRaisesRegex(OSError, error):
                             hw.check_hevc_refusal(ctx)
                     else:
                         self.assertIn("original tablet continued", hw.check_hevc_refusal(ctx))
                 ctx.daemon.assert_called_once_with("hevc-refusal", "--encoder", "x264", trace="hevc-refusal")
+                if initial != start:
+                    connect.assert_not_called()
+                    ctx.say.assert_not_called()
+                    continue
+                ctx.say.assert_called_once_with("Injecting a synthetic HEVC-only peer; the real tablet should stay connected.")
                 connect.assert_called_once_with(port=hw.PORT)
                 frame, = synthetic.sendall.call_args.args
                 self.assertEqual(td.parse_hello(frame[5:])[-1], mask)
@@ -637,11 +649,17 @@ class HardwareHelpersTest(unittest.TestCase):
         tuned = session("HEVC", "c2.vendor.hevc.decoder (tuned)")
         plain = session("HEVC", "c2.vendor.low_latency.decoder")
         h264 = session("H.264", "c2.vendor.avc.decoder (tuned)")
-        for negotiated, evidence, ack_error, expected in (
-            ("hevc", tuned, None, "pass"),
-            ("hevc", tuned + plain, None, "skip"),
-            ("h264", tuned, None, "negotiated h264"),
-            ("hevc", tuned, OSError("No fresh ACK"), "No fresh ACK"),
+        for negotiated, evidence, later_host, ack_error, expected in (
+            ("hevc", tuned, "", None, "pass"),
+            ("hevc", plain, "", None, "skip"),
+            ("h264", tuned, "", None, "negotiated h264"),
+            ("hevc", h264, "", None, "current HEVC session"),
+            ("hevc", tuned.splitlines()[0] + "\n", "", None, "one started HEVC decoder"),
+            ("hevc", plain + tuned, f"\ntablet disconnected (connection closed)\n{hw.CONNECTION}2\n",
+             None, "one uninterrupted"),
+            ("hevc", tuned, f"\n{hw.CONNECTION}2\n", None, "one uninterrupted"),
+            ("hevc", plain + tuned, "", None, "one uninterrupted"),
+            ("hevc", tuned, "", OSError("No fresh ACK"), "No fresh ACK"),
         ):
             with self.subTest(negotiated=negotiated, evidence=evidence, ack_error=ack_error):
                 ctx = Mock(spec=hw.CheckSession)
@@ -650,7 +668,9 @@ class HardwareHelpersTest(unittest.TestCase):
 
                 def daemon_log(path):
                     selected = "h264" if path.stem == "h264" else negotiated
-                    return f"tablet connected: 1920x1080, 244 dpi; selected codec {selected} (requested {path.stem}, tablet mask 0x3)"
+                    connection = (f"tablet connected: 1920x1080, 244 dpi; selected codec {selected} "
+                                  f"(requested {path.stem}, tablet mask 0x3)\n{hw.CONNECTION}1\n{hw.DECODER_ACK}1\n")
+                    return connection if path.stem == "h264" else connection + later_host
 
                 with patch.object(hw, "stop_app"), patch.object(hw, "launch_app"), \
                         patch.object(hw, "tablet_time", return_value="now"), \

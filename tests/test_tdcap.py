@@ -1,4 +1,6 @@
 """Capture helper checks that do not need a live PipeWire node or VAAPI."""
+import fcntl
+import os
 from pathlib import Path
 import shlex
 import shutil
@@ -62,6 +64,18 @@ class CaptureTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("VAAPI unavailable", result.stderr)
         self.assertIn("using x264 encoder", result.stderr)
+
+    def test_stdin_eof_exits_even_when_stdout_is_full_before_capture(self):
+        read_fd, write_fd = os.pipe()
+        try:
+            size = fcntl.fcntl(write_fd, fcntl.F_GETPIPE_SZ)
+            self.assertEqual(os.write(write_fd, bytes(size)), size)
+            result = subprocess.run([self.stream, "never-negotiated"], input=b"",
+                                    stdout=write_fd, stderr=subprocess.PIPE, timeout=3)
+            self.assertEqual(result.returncode, 0, result.stderr)
+        finally:
+            os.close(write_fd)
+            os.close(read_fd)
 
     def test_vaapi_only_requests_do_not_fall_back(self):
         for args in (["--encoder", "vaapi"], ["--codec", "hevc"]):

@@ -593,7 +593,8 @@ def trace_connections(td, *, all_acks=False):
                         active.acknowledged = True
                         td.log.info("%s%d", DECODER_ACK, active.id)
                     if all_acks:
-                        td.log.info("%s%d", STREAM_ACK, active.id)
+                        capture_us, = struct.unpack_from("<Q", payload)
+                        td.log.info("%s%d capture_us=%d", STREAM_ACK, active.id, capture_us)
         return kind, payload
 
     td.Daemon, td.read_msg = ConnectionTraceDaemon, read_with_trace
@@ -1093,18 +1094,22 @@ def check_tablet_codecs(ctx):
         since = tablet_time(ctx, f"{codec}-clock")
         with ctx.daemon(codec, "--codec", codec, trace="codec") as log:
             launch_app(ctx, f"{codec}-start")
-            wait_connected_stream(ctx, log)
+            peer = wait_connected_stream(ctx, log)
             evidence = logcat(ctx, f"{codec}-logcat", since)
-            negotiated = re.findall(r"tablet connected: .*; selected codec (\w+) \(", read_log(log))
-            require(negotiated and negotiated[-1] == codec,
-                    f"Requested {label}, but the daemon negotiated {negotiated[-1] if negotiated else 'no codec'}")
+            host = read_log(log)
+            negotiated = re.findall(r"tablet connected: .*; selected codec (\w+) \(", host)
             sessions = list(re.finditer(r"\btabdisplay\s*:\s+connected: \d+x\d+ (H\.264|HEVC)[^\S\n]*$",
                                         evidence, re.M))
-            require(sessions and sessions[-1][1] == label, f"Android did not report a current {label} session")
+            require(len(negotiated) == len(sessions) == 1
+                    and re.findall(rf"{CONNECTION}(\d+)\b", host) == [peer]
+                    and "tablet disconnected" not in host,
+                    f"{label} trial did not have one uninterrupted host and Android connection; retry the check")
+            require(negotiated[0] == codec, f"Requested {label}, but the daemon negotiated {negotiated[0]}")
+            require(sessions[0][1] == label, f"Android did not report a current {label} session")
             decoders = re.findall(r"\btabdisplay\s*:\s+decoder (\S+)( \(tuned\))?[^\S\n]*$",
-                                  evidence[sessions[-1].end():], re.M)
-            require(decoders, f"Android did not report a started {label} decoder")
-            if not decoders[-1][1]:
+                                  evidence[sessions[0].end():], re.M)
+            require(len(decoders) == 1, f"Android did not report one started {label} decoder")
+            if not decoders[0][1]:
                 missing_low_latency.append(label)
             ctx.ready(f"Move a window on the tablet display and inspect {label} video for corruption or black frames.")
     verdict = ctx.judge("Did both codecs display clean video?")
@@ -1300,10 +1305,16 @@ def check_hevc_refusal(ctx):
         rejection = ctx.wait(log, rf"rejected connection: no common video codec \(tablet mask 0x{hevc_mask:x}; x264: h264\)",
                              offset)
         offset += rejection.end()
+        cutoff_us = time.monotonic_ns() // 1000
         ctx.ready("Move a window on the tablet display to generate fresh frames on the original connection.")
-        for _ in range(2):
-            ack = ctx.wait(log, rf"{STREAM_ACK}{peer_id}\b", offset)
+        deadline = time.monotonic() + CONNECT_TIMEOUT_S
+        fresh = 0
+        while fresh < 2 and (remaining := deadline - time.monotonic()) > 0:
+            ack = ctx.wait(log, rf"{STREAM_ACK}{peer_id} capture_us=(\d+)\b", offset, timeout=remaining)
             offset += ack.end()
+            if int(ack[1]) > cutoff_us:
+                fresh += 1
+        require(fresh == 2, "The original tablet did not acknowledge two frames captured after the refusal")
     return "The synthetic HEVC-only peer was refused; the original tablet continued sending decoder-release ACKs."
 
 

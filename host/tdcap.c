@@ -104,6 +104,7 @@ static uint64_t n_captured, n_dropped;
 
 static pthread_mutex_t out_lock = PTHREAD_MUTEX_INITIALIZER;
 static int output_stopped;
+static const char *pending_backend;
 
 static void die(const char *fmt, ...)
 {
@@ -149,14 +150,23 @@ static void emit(char type, const void *head, size_t head_len,
     uint32_t len = head_len + body_len;
     pre[0] = type;
     memcpy(pre + 1, &len, 4);
-    struct iovec iov[3] = {
+    pthread_mutex_lock(&out_lock);
+    uint8_t backend[10] = { 'E' };
+    uint32_t backend_len = pending_backend ? strlen(pending_backend) : 0;
+    if (backend_len) {
+        memcpy(backend + 1, &backend_len, 4);
+        memcpy(backend + 5, pending_backend, backend_len);
+        pending_backend = NULL;
+    }
+    struct iovec iov[] = {
+        { backend, backend_len ? backend_len + 5 : 0 },
         { pre, 5 }, { (void *)head, head_len }, { (void *)body, body_len },
     };
-    pthread_mutex_lock(&out_lock);
+    const int count = sizeof iov / sizeof *iov;
     int idx = 0;
-    while (!output_stopped && idx < 3) {
+    while (!output_stopped && idx < count) {
         if (iov[idx].iov_len == 0) { idx++; continue; }
-        ssize_t n = writev(STDOUT_FILENO, iov + idx, 3 - idx);
+        ssize_t n = writev(STDOUT_FILENO, iov + idx, count - idx);
         if (n < 0) {
             if (errno == EINTR) continue;
             if (errno == EAGAIN) {
@@ -165,7 +175,7 @@ static void emit(char type, const void *head, size_t head_len,
             }
             _exit(0);               /* reader went away: normal shutdown */
         }
-        while (n > 0 && idx < 3) {
+        while (n > 0 && idx < count) {
             if ((size_t)n >= iov[idx].iov_len) {
                 n -= iov[idx].iov_len;
                 iov[idx].iov_len = 0;
@@ -973,8 +983,7 @@ int main(int argc, char **argv)
         die("set stdout nonblocking: %m");
     av_log_set_level(AV_LOG_WARNING);
     select_encoder();
-    const char *backend = software ? "x264" : "vaapi";
-    emit('E', backend, strlen(backend), NULL, 0);
+    pending_backend = software ? "x264" : "vaapi";
     cur_max_fps = SPA_FRACTION(opt.mon_num, opt.mon_den);
     pw_init(NULL, NULL);
     start_stream();
