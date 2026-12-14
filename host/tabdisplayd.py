@@ -111,6 +111,7 @@ class Layout:
         self.path = path
         self.default_scale = default_scale
         self.applying = False
+        self.restore_pending = False
         self.settled = False    # set once the initial layout is in place
         self.virtual_rect = None    # logical x, y, w, h of our monitor
         self.virtual_spec = None    # its [vendor, product, serial]
@@ -159,16 +160,23 @@ class Layout:
                                if not Layout._virtual(m[0])))
 
     def wait_and_apply(self, timeout=5.0):
+        self.restore_pending = True
+        self.settled = False
         self.virtual_spec = self.virtual_rect = None
+        saw_virtual = False
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             serial, monitors, logical, _ = self._state()
             if any(self._virtual(m[0]) for lm in logical for m in lm[5]):
+                saw_virtual = True
                 self._note_rect(monitors, logical)
                 if self._apply(serial, monitors, logical):
                     return True
             time.sleep(0.1)
-        log.warning("virtual monitor did not appear in the layout")
+        if saw_virtual:
+            log.warning("initial layout is still pending for the virtual monitor")
+        else:
+            log.warning("virtual monitor did not appear in the layout")
         return False
 
     def _apply(self, serial, monitors, logical):
@@ -210,9 +218,11 @@ class Layout:
                 data = self._load()
                 data.pop(self._key(logical), None)
                 self._save(data)
+            return False
         finally:
             self.applying = False
-            self.settled = True
+        self.restore_pending = False
+        self.settled = True
         self.refresh_rect()
         return True
 
@@ -225,13 +235,17 @@ class Layout:
 
     def remember(self):
         """Record the current arrangement (called on MonitorsChanged)."""
-        if self.applying or not self.settled:
+        if self.applying or not (self.restore_pending or self.settled):
             return
         try:
-            _serial, monitors, logical, _ = self._state()
+            serial, monitors, logical, _ = self._state()
         except GLib.Error:
             return
         self._note_rect(monitors, logical)
+        if self.restore_pending:
+            if any(self._virtual(m[0]) for lm in logical for m in lm[5]):
+                self._apply(serial, monitors, logical)
+            return
         entry = {"pos": {}}
         for x, y, scale, _t, _p, mons, _props in logical:
             conn = mons[0][0]
@@ -453,8 +467,15 @@ class Daemon:
                                   lambda *a: self._monitors_changed())
 
     def _monitors_changed(self):
-        if self.capture is not None:
-            threading.Thread(target=self.layout.remember, daemon=True).start()
+        capture = self.capture
+        if capture is not None:
+            threading.Thread(target=self._remember_layout, args=(capture,),
+                             daemon=True).start()
+
+    def _remember_layout(self, capture):
+        with self.lock:
+            if self.capture is capture:
+                self.layout.remember()
 
     # -- records from tdcap (tdcap-out thread) ------------------------------
 
@@ -635,7 +656,6 @@ class Daemon:
                     if self.capture is None:
                         self.pointer = None
                 if self.capture is None:
-                    self.layout.settled = False
                     capture = Capture(self.bus, self.args, width, height,
                                       self.layout, self.on_record,
                                       self.on_capture_exit)

@@ -44,6 +44,7 @@ class WireTest(unittest.TestCase):
         a, b = socket.socketpair()
         try:
             a.sendall(b"V" + struct.pack("<I", (64 << 20) + 1))
+            a.shutdown(socket.SHUT_WR)
             with self.assertRaises(ConnectionError):
                 td.read_msg(b)
         finally:
@@ -115,6 +116,49 @@ class LayoutKeyTest(unittest.TestCase):
         self.assertEqual(layout.virtual_spec, ["vendor", "product", "new-serial"])
         self.assertFalse(layout.settled)
 
+    def test_monitor_notification_retries_restore_after_timeout(self):
+        bus = Mock()
+        layout = td.Layout(bus, None, 1.75)
+        saved = {"scale": 2.0, "pos": {"virtual": [120, 60]}}
+        layout._load = Mock(return_value={"": saved})
+        layout._save = Mock()
+        spec = ("Meta-0", "vendor", "product", "serial")
+        logical = self.logical("Meta-0")
+        incomplete = (1, [(spec, [], {})], logical, {})
+        mode = ("mode", 1280, 800, 60, 1.0, [1.0, 2.0], {"is-current": True})
+        complete = (2, [(spec, [mode], {})], logical, {})
+        layout._state = Mock(side_effect=[incomplete, incomplete, complete, complete])
+        with patch.object(td.time, "monotonic", side_effect=[0, 0, 6]), \
+                patch.object(td.time, "sleep"), self.assertLogs(td.log, "WARNING") as logs:
+            self.assertFalse(layout.wait_and_apply())
+        self.assertIn("initial layout is still pending", logs.output[0])
+        layout.remember()
+        self.assertFalse(layout.settled)
+        layout._save.assert_not_called()
+        bus.call_sync.assert_not_called()
+        layout.remember()
+        self.assertTrue(layout.settled)
+        self.assertFalse(layout.restore_pending)
+        request = bus.call_sync.call_args.args[4].unpack()
+        self.assertEqual(request[0], 2)
+        self.assertEqual(request[2][0][:3], (120, 60, 2.0))
+        layout._save.assert_not_called()
+
+    def test_failed_apply_leaves_restore_pending(self):
+        bus = Mock()
+        bus.call_sync.side_effect = td.GLib.Error("stale snapshot")
+        layout = td.Layout(bus, None, 1.75)
+        layout._load = Mock(return_value={})
+        spec = ("Meta-0", "vendor", "product", "serial")
+        mode = ("mode", 1280, 800, 60, 1.0, [1.0, 2.0], {"is-current": True})
+        layout._state = Mock(return_value=(1, [(spec, [mode], {})],
+                                          self.logical("Meta-0"), {}))
+        with patch.object(td.time, "monotonic", side_effect=[0, 0, 6]), \
+                patch.object(td.time, "sleep"), self.assertLogs(td.log, "WARNING"):
+            self.assertFalse(layout.wait_and_apply())
+        self.assertTrue(layout.restore_pending)
+        self.assertFalse(layout.settled)
+
 
 class DaemonTest(unittest.TestCase):
     def test_size_override_must_match_client_dimension_limits(self):
@@ -141,7 +185,7 @@ class DaemonTest(unittest.TestCase):
             daemon.on_record(daemon.capture, b"V", struct.pack("<QIB", 0, 0, 1))
         daemon.send.assert_not_called()
         self.assertFalse(daemon.client_synced)
-        self.assertEqual(daemon.sent, 0)
+        self.assertEqual((daemon.sent, daemon.acked), (0, 0))
         self.assertEqual(daemon.stats.frames, 0)
 
     def test_unread_startup_records_time_out(self):
@@ -168,6 +212,32 @@ class DaemonTest(unittest.TestCase):
                 worker.join(4)
                 self.assertFalse(worker.is_alive())
         daemon.teardown.assert_called_once_with("startup failed")
+
+    def test_ack_from_replaced_client_does_not_touch_replacement_state(self):
+        args = td.build_parser().parse_args(["--no-input"])
+        with patch.object(td.Gio, "bus_get_sync", return_value=Mock()), \
+                patch.object(td, "Scrubber"):
+            daemon = td.Daemon(args)
+        old, replacement = Mock(), Mock()
+        daemon.capture = Mock(size=(2560, 1600))
+        daemon._load_sprite = Mock(return_value=None)
+
+        def read(_conn):
+            if daemon.client is None:
+                return "H", hello()
+            if daemon.client is old:
+                daemon.client = replacement
+                daemon.sent, daemon.acked = 3, 1
+                return "A", struct.pack("<QI", 0, 7)
+            raise ConnectionError
+
+        with patch.object(td, "read_msg", side_effect=read):
+            daemon.handle_client(old)
+        self.assertIs(daemon.client, replacement)
+        self.assertEqual((daemon.sent, daemon.acked), (3, 1))
+        self.assertEqual(daemon.stats.latency, [])
+        self.assertEqual(daemon.stats.held, [])
+        replacement.close.assert_not_called()
 
     def test_idle_refinement_resumes_only_after_new_motion(self):
         daemon = td.Daemon.__new__(td.Daemon)
