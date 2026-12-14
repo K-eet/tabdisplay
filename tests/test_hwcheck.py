@@ -462,7 +462,8 @@ class HardwareHelpersTest(unittest.TestCase):
         ctx.daemon.side_effect = [nullcontext(Path(mode + ".log")) for mode in ("overlay", "embedded")]
         ctx.judge.side_effect = [("pass", ""), ("fail", "stayed visible")]
         with patch.object(hw, "wait_connected_stream", side_effect=["1", "2"]) as connected, \
-                patch.object(hw, "restart_stream") as restart:
+                patch.object(hw, "restart_stream", side_effect=["3", "4"]) as restart, \
+                patch.object(hw, "verify_stream") as verify:
             status, note = hw.check_cursor(ctx)
         self.assertEqual(ctx.daemon.call_args_list, [call("overlay", "--cursor", "overlay", trace="cursor"),
                                                     call("embedded", "--cursor", "embedded", trace="cursor")])
@@ -473,6 +474,9 @@ class HardwareHelpersTest(unittest.TestCase):
         ])
         self.assertEqual(status, "fail")
         self.assertIn("embedded: fail (stayed visible)", note)
+        self.assertEqual(verify.call_args_list, [call(ctx, Path("overlay.log"), "1"),
+                                                call(ctx, Path("overlay.log"), "3"),
+                                                call(ctx, Path("embedded.log"), "2")])
 
     def test_skipping_embedded_readiness_preserves_overlay_failure(self):
         with TemporaryDirectory() as root:
@@ -480,7 +484,8 @@ class HardwareHelpersTest(unittest.TestCase):
                                   Mock(side_effect=["", "", "", "f overlay stayed visible", "s"]), None)
             with patch.object(ctx, "daemon", side_effect=[
                 nullcontext(Path(mode + ".log")) for mode in ("overlay", "embedded")
-            ]), patch.object(hw, "wait_connected_stream"), patch.object(hw, "restart_stream"):
+            ]), patch.object(hw, "wait_connected_stream"), patch.object(hw, "restart_stream"), \
+                    patch.object(hw, "verify_stream"):
                 outcome = hw.run_check(ctx)
             self.assertEqual(outcome.status, "fail")
             self.assertIn("overlay: fail (overlay stayed visible)", outcome.note)
@@ -547,7 +552,7 @@ class HardwareHelpersTest(unittest.TestCase):
                 daemon.client = object()
             return kind, payload
 
-        td = SimpleNamespace(Daemon=Daemon, read_msg=read, log=Mock())
+        td = SimpleNamespace(Daemon=Daemon, read_msg=read, log=Mock(), GLib=Mock())
         hw.trace_connections(td, all_acks=True)
         daemon = td.Daemon()
         hello, ack = ("H", b"", False), ("A", struct.pack("<QI", 1234, 0), False)
@@ -560,6 +565,11 @@ class HardwareHelpersTest(unittest.TestCase):
             call("%s%d capture_us=%d", hw.STREAM_ACK, 2, 1234),
             call("%s%d capture_us=%d", hw.STREAM_ACK, 2, 1234),
         ])
+        _, registered_signal, callback = td.GLib.unix_signal_add.call_args.args
+        self.assertEqual(registered_signal, hw.signal.SIGUSR1)
+        daemon.capture = Mock()
+        self.assertTrue(callback())
+        daemon.capture.command.assert_called_once_with("idr")
 
     def test_forced_x264_requires_backend_then_decoder_ack_before_owner_verdict(self):
         for error in ("backend missing", "decoder ACK missing"):
@@ -573,7 +583,7 @@ class HardwareHelpersTest(unittest.TestCase):
                     hw.check_forced_x264(ctx)
                 self.assertEqual(ctx.wait.call_args_list[0], call(log, "tdcap: using x264 encoder"))
                 if error == "decoder ACK missing":
-                    self.assertIn("capture->on-screen", ctx.wait.call_args.args[1])
+                    self.assertIn(hw.DECODER_ACK, ctx.wait.call_args.args[1])
                 ctx.judge.assert_not_called()
 
     def test_x264_checks_require_backend_capture_and_decoder_evidence(self):
@@ -586,8 +596,10 @@ class HardwareHelpersTest(unittest.TestCase):
         self.assertEqual([item.args[1] for item in ctx.wait.call_args_list[:3]], [
             "tdcap: using x264 encoder", "tdcap: format .*", r"tdcap: captured [1-9]\d* dropped "])
         self.assertIn("capture->on-screen", ctx.wait.call_args.args[1])
-        self.assertEqual(hw.check_forced_x264(ctx), ("pass", ""))
-        ctx.daemon.assert_called_with("forced-x264", "--encoder", "x264")
+        with patch.object(hw, "wait_connected_stream", return_value="4"), patch.object(hw, "verify_stream") as verify:
+            self.assertEqual(hw.check_forced_x264(ctx), ("pass", ""))
+        ctx.daemon.assert_called_with("forced-x264", "--encoder", "x264", trace="continuity")
+        verify.assert_called_once_with(ctx, log, "4")
         ctx.wait.side_effect = OSError("No decoder-release ACK")
         with self.assertRaises(OSError):
             hw.check_shm_x264(ctx)
@@ -605,9 +617,11 @@ class HardwareHelpersTest(unittest.TestCase):
             (start, b"C", refusal + fresh, "did not close"),
             (start, b"", fresh, "rejected connection"),
             (start, b"", refusal + f"{hw.CONNECTION}3\n{hw.STREAM_ACK}3 capture_us=101\n" * 2,
-             "decoder ACK on connection 1"),
+             "disconnected or was replaced"),
             (start, b"", refusal + queued + fresh.splitlines()[0] + "\n", "decoder ACK on connection 1"),
             (start, b"", refusal + queued, "decoder ACK on connection 1"),
+            (start, b"", refusal + "tablet disconnected (connection closed)\n" + fresh,
+             "disconnected or was replaced"),
             (f"{hw.CONNECTION}1\n", b"", refusal + fresh, "first decoder ACK"),
         ):
             with self.subTest(reply=reply, suffix=suffix):
@@ -624,8 +638,11 @@ class HardwareHelpersTest(unittest.TestCase):
                     raise OSError(pattern)
 
                 ctx.wait.side_effect = wait
+                def read(_log):
+                    return initial + (refusal if synthetic.sendall.called and refusal in suffix else "")
+
                 with patch.object(hw, "connect_peer", return_value=nullcontext(synthetic)) as connect, \
-                        patch.object(hw, "launch_app"), patch.object(hw, "read_log", return_value=initial), \
+                        patch.object(hw, "launch_app"), patch.object(hw, "read_log", side_effect=read), \
                         patch.object(hw.time, "monotonic_ns", return_value=100_000):
                     if error:
                         with self.assertRaisesRegex(OSError, error):
@@ -676,6 +693,7 @@ class HardwareHelpersTest(unittest.TestCase):
                         patch.object(hw, "tablet_time", return_value="now"), \
                         patch.object(hw, "logcat", side_effect=[h264, evidence]), \
                         patch.object(hw, "read_log", side_effect=daemon_log), \
+                        patch.object(hw, "verify_stream"), \
                         patch.object(hw, "wait_connected_stream", side_effect=["1", ack_error or "1"]) as ack:
                     if expected in {"pass", "skip"}:
                         self.assertEqual(hw.check_tablet_codecs(ctx)[0], expected)
@@ -688,13 +706,130 @@ class HardwareHelpersTest(unittest.TestCase):
         ctx = Mock(spec=hw.CheckSession)
         ctx.daemon.side_effect = [nullcontext(Path(mode + ".log")) for mode in ("vbr", "cbr")]
         ctx.judge.return_value = ("fail", "Only VBR sharpened.")
-        self.assertEqual(hw.check_refinement(ctx), ("fail", "Only VBR sharpened."))
+        with patch.object(hw, "wait_connected_stream", side_effect=["1", "2"]), \
+                patch.object(hw, "verify_stream") as verify:
+            self.assertEqual(hw.check_refinement(ctx), ("fail", "Only VBR sharpened."))
         self.assertEqual([call.args[0] for call in ctx.daemon.call_args_list], ["vbr", "cbr"])
         self.assertEqual(ctx.daemon.call_args_list, [call("vbr", "--rc", "vbr", trace="refine"),
                                                     call("cbr", "--rc", "cbr", trace="refine")])
         self.assertEqual([call.args[0].split(":")[0] for call in ctx.ready.call_args_list], ["VBR", "CBR"])
-        self.assertEqual(ctx.wait.call_count, 2)
+        self.assertEqual(verify.call_args_list, [call(ctx, Path("vbr.log"), "1"), call(ctx, Path("cbr.log"), "2")])
         ctx.judge.assert_called_once()
+
+    def test_visual_checks_reject_disconnect_during_each_live_prompt(self):
+        for check, args, prompt in (
+            (hw.check_cursor_mode, ("overlay",), "Move the cursor off"),
+            (hw.check_cursor_mode, ("overlay",), "Were alpha"),
+            (hw.check_idle_stall, (), "Leave the tablet and mouse idle"),
+            (hw.check_hotplug, (), "In Settings"),
+            (hw.check_input, (), "Startup mapping"),
+            (hw.check_input, (), "The startup deadline was forced"),
+            (hw.check_input, (), "Late mapping"),
+            (hw.check_refinement, (), "VBR:"),
+            (hw.check_refinement, (), "CBR:"),
+            (hw.check_pointer, (), "Park the cursor"),
+            (hw.check_pointer, (), "Inspect the stationary pointer"),
+            (hw.check_pointer, (), "Inspect the pointer after leaving"),
+            (hw.check_pointer, (), "Inspect the pointer after restarting"),
+            (hw.check_tablet_codecs, (), "inspect H.264"),
+            (hw.check_tablet_codecs, (), "inspect HEVC"),
+            (hw.check_forced_x264, (), "Do moving windows"),
+        ):
+            with self.subTest(check=check.__name__, prompt=prompt), TemporaryDirectory() as root:
+                ctx = Mock(spec=hw.CheckSession)
+                ctx.directory = Path(root)
+                (ctx.directory / "layout-hotplug.json").write_text("{}")
+                ctx.runner = Mock()
+                ctx.runner.process.return_value = nullcontext()
+                ctx.adb.return_value = subprocess.CompletedProcess([], 0, b"")
+                logs = {}
+                active = None
+                seen = []
+                prompts = []
+                scroll = iter(range(1, 25))
+
+                def connect(log):
+                    peer = str(next(scroll))
+                    logs[log] += f"{hw.CONNECTION}{peer}\n{hw.DECODER_ACK}{peer}\n"
+                    return peer
+
+                def daemon(name="daemon", *_options, **_kwargs):
+                    nonlocal active
+                    active = Path(name + ".log")
+                    logs[active] = f"tablet connected: 1x1; selected codec {name} (requested {name})\n"
+                    return nullcontext(active)
+
+                def read(log):
+                    return logs[log]
+
+                def answer(message):
+                    prompts.append(message)
+                    if prompt in message:
+                        seen.append(message)
+                        logs[active] += "tablet disconnected (connection closed)\n"
+                    return "pass", ""
+
+                def request_frame(log):
+                    peer = re.findall(rf"{hw.CONNECTION}(\d+)\b", logs[log])[-1]
+                    logs[log] += f"{hw.STREAM_ACK}{peer} capture_us=101\n"
+
+                def wait(log, pattern, offset=0, **_kwargs):
+                    if pattern.startswith(hw.STREAM_ACK):
+                        match = re.search(pattern, read(log)[offset:])
+                        if match is None:
+                            raise OSError("No fresh decoder ACK")
+                        return match
+                    return re.search(r"(\[.*\])", "[]")
+
+                def android_log(_ctx, label, _since):
+                    codec = "H.264" if label == "h264-logcat" else "HEVC"
+                    return f"I tabdisplay: connected: 1920x1080 {codec}\nI tabdisplay: decoder vendor.decoder (tuned)\n"
+
+                ctx.daemon.side_effect = daemon
+                ctx.ready.side_effect = ctx.judge.side_effect = answer
+                ctx.wait.side_effect = wait
+                ctx.request_frame.side_effect = request_frame
+                with patch.multiple(hw, read_log=read,
+                                    wait_connected_stream=lambda _ctx, log, *_args: connect(log),
+                                    restart_stream=lambda _ctx, log, *_args: connect(log),
+                                    tablet_hotplug=Mock(return_value=0), layout_matches=Mock(return_value=True),
+                                    resize_tablet=Mock(side_effect=lambda _ctx: nullcontext()),
+                                    stop_app=Mock(), launch_app=Mock(), tablet_time=Mock(return_value="now"),
+                                    logcat=android_log, connect_peer=Mock(return_value=nullcontext(Mock())),
+                                    fakeclient=Mock()), patch.object(hw.time, "sleep"), \
+                        patch.object(hw.time, "monotonic_ns", return_value=100_000):
+                    with self.assertRaisesRegex(OSError, "disconnected or was replaced"):
+                        check(ctx, *args)
+                self.assertEqual(len(seen), 1)
+                self.assertEqual(prompts[-1], seen[0])
+
+    def test_post_prompt_probe_rejects_stale_acks_and_rechecks_after_the_ack(self):
+        log = Path("codec.log")
+        start = f"{hw.CONNECTION}1\n{hw.DECODER_ACK}1\n"
+        fresh = f"{hw.STREAM_ACK}1 capture_us=101\n"
+        stale = f"{hw.STREAM_ACK}1 capture_us=100\n"
+        for during, ending, expected in (
+            (fresh, "", None),
+            (stale, "", "No fresh decoder ACK"),
+            (fresh, "tablet disconnected (connection closed)\n", "disconnected or was replaced"),
+        ):
+            with self.subTest(during=during, ending=ending):
+                ctx = Mock(spec=hw.CheckSession)
+
+                def wait(_log, pattern, offset, **_kwargs):
+                    if match := re.search(pattern, (start + during)[offset:]):
+                        return match
+                    raise OSError("No fresh decoder ACK")
+
+                ctx.wait.side_effect = wait
+                with patch.object(hw, "read_log", side_effect=[start, start + during + ending]), \
+                        patch.object(hw.time, "monotonic_ns", return_value=100_000):
+                    if expected:
+                        with self.assertRaisesRegex(OSError, expected):
+                            hw.verify_stream(ctx, log, "1")
+                    else:
+                        hw.verify_stream(ctx, log, "1")
+                ctx.request_frame.assert_called_once_with(log)
 
     def test_daemon_uses_layout_file_inside_check_artifacts(self):
         with TemporaryDirectory() as root:

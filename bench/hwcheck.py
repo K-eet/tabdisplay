@@ -38,6 +38,7 @@ DECODER_ACK = "hwcheck: first decoder ACK on connection "
 STREAM_ACK = "hwcheck: decoder ACK on connection "
 CONNECTION_EVENT = rf"{CONNECTION}(?P<accepted>\d+)\b|{DECODER_ACK}(?P<ack>\d+)\b"
 CONNECT_TIMEOUT_S = 25
+STREAM_INTERRUPTED = r"tablet disconnected|tablet unplugged|removing the virtual monitor"
 ENCODER_LOG = re.compile(r"tdcap: using (VAAPI|x264) encoder")
 STATS_BACKEND = re.compile(r" \| backend (vaapi|x264|mixed|unknown)(?=\s|$)")
 MOTION_DURATION_S = 20
@@ -379,6 +380,7 @@ class CheckSession:
         self.measurements = {}
         self.facts = facts
         self.daemon_logs = {}
+        self.daemon_processes = {}
         self.build_install_succeeded = False
 
     def ready(self, prompt):
@@ -435,9 +437,16 @@ class CheckSession:
         with self.runner.process([*command, "--port", str(port), *options, "--sprite-file", str(sprite),
                                   "--layout-file", str(layout)], log) as proc:
             self.wait(log, f"listening on 127.0.0.1:{port}", process=proc)
-            yield log
+            self.daemon_processes[log] = proc
+            try:
+                yield log
+            finally:
+                del self.daemon_processes[log]
         if proc.returncode:
             raise OSError(f"Daemon exited with status {proc.returncode}; see {log.name}")
+
+    def request_frame(self, log):
+        self.daemon_processes[log].send_signal(signal.SIGUSR1)
 
     def wait(self, log, pattern, offset=0, timeout=20, process=None):
         deadline = time.monotonic() + timeout
@@ -574,6 +583,17 @@ def trace_connections(td, *, all_acks=False):
     active = threading.local()
 
     class ConnectionTraceDaemon(td.Daemon):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            if all_acks:
+                td.GLib.unix_signal_add(td.GLib.PRIORITY_DEFAULT, signal.SIGUSR1, self.request_frame)
+
+        def request_frame(self):
+            capture = self.capture
+            if capture is not None:
+                capture.command("idr")
+            return True
+
         def handle_client(self, conn):
             active.daemon, active.id = self, next(peers)
             active.accepted = active.acknowledged = False
@@ -664,8 +684,8 @@ def trace_daemon(mode, directory):
         trace_late_layout(td)
     elif mode == "stalled-write":
         trace_stalled_write(td)
-    if mode in {"cursor", "reconnect", "codec", "hevc-refusal"}:
-        trace_connections(td, all_acks=mode == "hevc-refusal")
+    if mode in {"cursor", "reconnect", "codec", "hevc-refusal", "continuity", "late-layout", "refine"}:
+        trace_connections(td, all_acks=True)
     del sys.argv[1:4]
     return td.main()
 
@@ -685,6 +705,32 @@ def wait_connected_stream(ctx, log, offset=0, previous=None):
         elif peer is not None and event["ack"] == peer:
             return peer
     raise OSError(f"No accepted connection with its first decoder ACK in {log.name} within {CONNECT_TIMEOUT_S}s")
+
+
+def same_stream(log, peer):
+    text = read_log(log)
+    first = re.search(rf"{DECODER_ACK}{peer}\b", text)
+    require(first and not re.search(rf"{STREAM_INTERRUPTED}|{CONNECTION}", text[first.end():]),
+            f"Tablet connection {peer} disconnected or was replaced in {log.name}")
+    return len(text)
+
+
+def verify_stream(ctx, log, peer, *, frames=1):
+    offset = same_stream(log, peer)
+    after_us = time.monotonic_ns() // 1000
+    deadline = time.monotonic() + CONNECT_TIMEOUT_S
+    for _ in range(frames):
+        ctx.request_frame(log)
+        while (remaining := deadline - time.monotonic()) > 0:
+            ack = ctx.wait(log, rf"{STREAM_ACK}{peer} capture_us=(\d+)\b|{STREAM_INTERRUPTED}|{CONNECTION}",
+                           offset, timeout=remaining)
+            offset += ack.end()
+            require(ack[1] is not None, f"Tablet connection {peer} disconnected or was replaced in {log.name}")
+            if int(ack[1]) > after_us:
+                break
+        else:
+            raise OSError(f"No fresh decoder ACK from connection {peer} in {log.name}")
+    same_stream(log, peer)
 
 
 def stop_app(ctx, label):
@@ -898,9 +944,13 @@ def check_cursor_mode(ctx, mode):
         peer = wait_connected_stream(ctx, log)
         ctx.ready(f"{mode}: Move the cursor over light and dark content. Inspect transparent edges and click alignment.")
         ctx.ready("Move the cursor off the tablet so it is hidden. Leave the mouse still.")
-        restart_stream(ctx, log, f"{mode}-hidden-reconnect", peer)
+        verify_stream(ctx, log, peer)
+        peer = restart_stream(ctx, log, f"{mode}-hidden-reconnect", peer)
         ctx.ready("Check the cursor is still hidden after reconnect. Move it back in and out to verify show/hide.")
-        return ctx.judge(f"{mode}: Were alpha, hotspot, visibility, and the hidden reconnect correct?")
+        verdict = ctx.judge(f"{mode}: Were alpha, hotspot, visibility, and the hidden reconnect correct?")
+        if verdict[0] == "pass":
+            verify_stream(ctx, log, peer)
+        return verdict
 
 
 def check_reconnect(ctx):
@@ -926,13 +976,11 @@ def check_reconnect(ctx):
 
 
 def check_idle_stall(ctx):
-    with ctx.daemon("idle") as log:
-        wait_stream(ctx, log)
+    with ctx.daemon("idle", trace="continuity") as log:
+        peer = wait_connected_stream(ctx, log)
         ctx.ready("Leave the tablet and mouse idle. The script will check the connection after 30 seconds.")
-        offset = len(read_log(log))
         time.sleep(30)
-        require(not re.search(r"tablet disconnected|send failed|tablet unplugged|tablet connected", read_log(log)[offset:]),
-                "The tablet disconnected during the idle window")
+        verify_stream(ctx, log, peer)
     with ctx.daemon("stall", local=True, trace="stalled-write") as log:
         with connect_peer(receive_buffer=1024) as peer:
             peer.sendall(hello())
@@ -957,6 +1005,7 @@ def check_hotplug(ctx):
         offset = len(read_log(log))
         ctx.ready("In Settings → Displays, move the virtual monitor to a different position and apply.")
         ctx.wait(log, "remembered layout:", offset)
+        verify_stream(ctx, log, peer)
         saved = json.loads(path.read_text())
         (ctx.directory / "saved-layout.json").write_text(json.dumps(saved, indent=2) + "\n")
         offset = tablet_hotplug(ctx, log, peer)
@@ -978,16 +1027,19 @@ def tablet_hotplug(ctx, log, peer):
 
 
 def check_input(ctx):
-    for branch, trace in (("startup", ""), ("late", "late-layout")):
+    for branch, trace in (("startup", "continuity"), ("late", "late-layout")):
         with ctx.daemon(branch, trace=trace) as log:
-            if trace:
+            peer = wait_connected_stream(ctx, log)
+            if branch == "late":
                 ctx.wait(log, "virtual monitor did not appear in the layout", timeout=25)
                 if "touch and pen devices created" not in read_log(log):
                     ctx.ready("The startup deadline was forced. Apply a display arrangement change to trigger MonitorsChanged.")
+                    verify_stream(ctx, log, peer)
             ctx.wait(log, "touch and pen devices created")
             with ctx.runner.process([PYTHON, "bench/inputwatch.py", "meta"],
                                     ctx.directory / f"{branch}-inputwatch.log"):
                 ctx.ready(f"{branch.capitalize()} mapping: tap all four tablet corners, then draw with the pen.")
+                verify_stream(ctx, log, peer)
     return ctx.judge("Did touch and pen land on the tablet in both startup and deferred cases?")
 
 
@@ -1004,9 +1056,10 @@ def check_reverse(ctx):
 def check_refinement(ctx):
     for mode in ("vbr", "cbr"):
         with ctx.daemon(mode, "--rc", mode, trace="refine") as log:
-            wait_stream(ctx, log)
+            peer = wait_connected_stream(ctx, log)
             ctx.ready(f"{mode.upper()}: Drag a window with detailed text on the tablet display, then hold it still. "
                       "Watch whether the image sharpens shortly after motion stops.")
+            verify_stream(ctx, log, peer)
     return ctx.judge("Did the idle image sharpen after motion stopped in both VBR and CBR?")
 
 
@@ -1070,8 +1123,10 @@ def check_pointer(ctx):
     with ctx.daemon(trace="reconnect") as log:
         peer = wait_connected_stream(ctx, log)
         ctx.ready("Park the cursor on a distinct feature on the tablet. Leave it stationary for all three screenshots.")
+        verify_stream(ctx, log, peer)
         with resize_tablet(ctx):
             ctx.ready("Inspect the stationary pointer after the resize.")
+            verify_stream(ctx, log, peer)
             ctx.screenshot("resize")
             offset = len(read_log(log))
             success(ctx.adb("surface-home", "shell", "input", "keyevent", "KEYCODE_HOME"), "Could not leave the app")
@@ -1080,9 +1135,11 @@ def check_pointer(ctx):
             launch_app(ctx, "surface-return")
             peer = wait_connected_stream(ctx, log, offset, peer)
             ctx.ready("Inspect the pointer after leaving and returning to the video surface.")
+            verify_stream(ctx, log, peer)
             ctx.screenshot("surface-recreation")
-            restart_stream(ctx, log, "pointer-reconnect", peer)
+            peer = restart_stream(ctx, log, "pointer-reconnect", peer)
             ctx.ready("Inspect the pointer after restarting the app and reconnecting.")
+            verify_stream(ctx, log, peer)
             ctx.screenshot("reconnect")
     return ctx.judge("Did the pointer stay on the same feature after all three events?")
 
@@ -1112,6 +1169,7 @@ def check_tablet_codecs(ctx):
             if not decoders[0][1]:
                 missing_low_latency.append(label)
             ctx.ready(f"Move a window on the tablet display and inspect {label} video for corruption or black frames.")
+            verify_stream(ctx, log, peer)
     verdict = ctx.judge("Did both codecs display clean video?")
     if verdict[0] == "pass" and missing_low_latency:
         return "skip", "Low-latency configuration not confirmed for " + ", ".join(missing_low_latency)
@@ -1286,10 +1344,13 @@ def check_shm_x264(ctx):
 
 
 def check_forced_x264(ctx):
-    with ctx.daemon("forced-x264", "--encoder", "x264") as log:
+    with ctx.daemon("forced-x264", "--encoder", "x264", trace="continuity") as log:
         ctx.wait(log, r"tdcap: using x264 encoder")
-        wait_stream(ctx, log)
-        return ctx.judge("x264 is active and decoder ACKs arrived. Do moving windows display correctly on the tablet?")
+        peer = wait_connected_stream(ctx, log)
+        verdict = ctx.judge("x264 is active and decoder ACKs arrived. Do moving windows display correctly on the tablet?")
+        if verdict[0] == "pass":
+            verify_stream(ctx, log, peer)
+        return verdict
 
 
 def check_hevc_refusal(ctx):
@@ -1302,19 +1363,9 @@ def check_hevc_refusal(ctx):
         with connect_peer(port=PORT) as peer:
             peer.sendall(hello(codecs=hevc_mask))
             require(peer.recv(1) == b"", "The daemon did not close the synthetic HEVC-only connection")
-        rejection = ctx.wait(log, rf"rejected connection: no common video codec \(tablet mask 0x{hevc_mask:x}; x264: h264\)",
-                             offset)
-        offset += rejection.end()
-        cutoff_us = time.monotonic_ns() // 1000
+        ctx.wait(log, rf"rejected connection: no common video codec \(tablet mask 0x{hevc_mask:x}; x264: h264\)", offset)
         ctx.ready("Move a window on the tablet display to generate fresh frames on the original connection.")
-        deadline = time.monotonic() + CONNECT_TIMEOUT_S
-        fresh = 0
-        while fresh < 2 and (remaining := deadline - time.monotonic()) > 0:
-            ack = ctx.wait(log, rf"{STREAM_ACK}{peer_id} capture_us=(\d+)\b", offset, timeout=remaining)
-            offset += ack.end()
-            if int(ack[1]) > cutoff_us:
-                fresh += 1
-        require(fresh == 2, "The original tablet did not acknowledge two frames captured after the refusal")
+        verify_stream(ctx, log, peer_id, frames=2)
     return "The synthetic HEVC-only peer was refused; the original tablet continued sending decoder-release ACKs."
 
 
