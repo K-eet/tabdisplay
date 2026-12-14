@@ -903,7 +903,7 @@ def check_motion(ctx):
     with ctx.daemon() as log:
         wait_stream(ctx, log)
         start = datetime.now()
-        motion(ctx, "motion", 15)
+        motion(ctx, "motion", 20)
         end = datetime.now()
         samples = motion_samples(read_log(log), start, end)
     ctx.measurements.update(benchmark_measurements(samples))

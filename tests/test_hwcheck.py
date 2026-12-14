@@ -95,7 +95,7 @@ class StatsTest(unittest.TestCase):
     def test_motion_check_requires_two_complete_windows(self):
         reference, = hw.parse_stats(STAT)
         for count in (0, 1, 2):
-            with self.subTest(count=count), patch.object(hw, "motion"), patch.object(hw, "read_log"), \
+            with self.subTest(count=count), patch.object(hw, "motion") as motion, patch.object(hw, "read_log"), \
                     patch.object(hw, "motion_samples", return_value=[reference] * count):
                 ctx = Mock(spec=hw.CheckSession)
                 ctx.daemon.return_value = nullcontext(Path("daemon.log"))
@@ -105,6 +105,7 @@ class StatsTest(unittest.TestCase):
                         hw.check_motion(ctx)
                 else:
                     self.assertIn("60.0 fps", hw.check_motion(ctx))
+                motion.assert_called_once_with(ctx, "motion", 20)
                 self.assertEqual(ctx.measurements["complete_windows"], count)
 
 
