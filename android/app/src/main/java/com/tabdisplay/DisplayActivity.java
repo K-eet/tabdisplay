@@ -8,8 +8,6 @@ import android.content.IntentFilter;
 import android.graphics.Bitmap;
 import android.graphics.Color;
 import android.media.MediaCodec;
-import android.media.MediaCodecInfo;
-import android.media.MediaCodecList;
 import android.media.MediaFormat;
 import android.os.Bundle;
 import android.os.Handler;
@@ -65,6 +63,7 @@ public class DisplayActivity extends Activity implements SurfaceHolder.Callback 
     private static final int PORT = 7070;
     private static final int RETRY_MS = 300;
     private static final int PEN_GONE_MS = 300;
+    private static final String WAITING = "tabdisplay\nwaiting for the computer";
     private static final int FRAME_RATE = 60;
     // The decoder's clocks follow the rate it is told to expect, and left
     // alone it assumes 30 fps. Declaring more than the real rate buys
@@ -150,7 +149,7 @@ public class DisplayActivity extends Activity implements SurfaceHolder.Callback 
         status.setTextSize(18);
         status.setGravity(Gravity.CENTER);
         status.setBackgroundColor(Color.BLACK);
-        status.setText("tabdisplay\nwaiting for the computer");
+        status.setText(WAITING);
         root.addView(status, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT));
@@ -184,10 +183,16 @@ public class DisplayActivity extends Activity implements SurfaceHolder.Callback 
         }
     }
 
-    private void showStatus(final boolean show) {
+    private void showStatus(Thread owner, String message) {
         ui.post(() -> {
-            status.setVisibility(show ? View.VISIBLE : View.GONE);
-            if (show) pointer.setVisibility(View.GONE);
+            if (linkThread != owner) return;
+            status.setVisibility(message == null ? View.GONE : View.VISIBLE);
+            if (message == null) {
+                refreshPointer();
+            } else {
+                status.setText(message);
+                pointer.setVisibility(View.GONE);
+            }
         });
     }
 
@@ -236,20 +241,6 @@ public class DisplayActivity extends Activity implements SurfaceHolder.Callback 
         Display.Mode m = getDisplay().getMode();
         int a = m.getPhysicalWidth(), b = m.getPhysicalHeight();
         return new int[] {Math.max(a, b), Math.min(a, b)};
-    }
-
-    private static int supportedCodecs() {
-        int mask = 0;
-        MediaCodecList list = new MediaCodecList(MediaCodecList.REGULAR_CODECS);
-        if (list.findDecoderForFormat(MediaFormat.createVideoFormat(
-                MediaFormat.MIMETYPE_VIDEO_AVC, 1920, 1080)) != null) {
-            mask |= Wire.CODEC_H264;
-        }
-        if (list.findDecoderForFormat(MediaFormat.createVideoFormat(
-                MediaFormat.MIMETYPE_VIDEO_HEVC, 1920, 1080)) != null) {
-            mask |= Wire.CODEC_HEVC;
-        }
-        return mask;
     }
 
     // ------------------------------------------------------------------
@@ -454,16 +445,18 @@ public class DisplayActivity extends Activity implements SurfaceHolder.Callback 
     static MediaFormat decoderFormat(String mime, int width, int height) {
         MediaFormat fmt = MediaFormat.createVideoFormat(mime, width, height);
         fmt.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, Wire.MAX_VIDEO_INPUT);
-        // Ask for frames out as soon as they are decodable, at the
-        // highest clock the SoC offers. The vendor keys are Qualcomm's
-        // spelling of the same request; unknown keys are ignored.
+        return fmt;
+    }
+
+    private static void tuneDecoder(MediaFormat fmt, String name) {
         fmt.setInteger(MediaFormat.KEY_LOW_LATENCY, 1);
         fmt.setInteger(MediaFormat.KEY_PRIORITY, 0);
         fmt.setInteger(MediaFormat.KEY_FRAME_RATE, FRAME_RATE);
         fmt.setInteger(MediaFormat.KEY_OPERATING_RATE, OPERATING_RATE);
-        fmt.setInteger("vendor.qti-ext-dec-low-latency.enable", 1);
-        fmt.setInteger("vendor.qti-ext-dec-picture-order.enable", 1);
-        return fmt;
+        if (name.startsWith("c2.qti.") || name.startsWith("OMX.qcom.")) {
+            fmt.setInteger("vendor.qti-ext-dec-low-latency.enable", 1);
+            fmt.setInteger("vendor.qti-ext-dec-picture-order.enable", 1);
+        }
     }
 
     // ------------------------------------------------------------------
@@ -472,6 +465,8 @@ public class DisplayActivity extends Activity implements SurfaceHolder.Callback 
 
     private final class Link implements Runnable {
         private final Surface surface;
+        private boolean hevcFailed;
+        private String decoderError;
 
         Link(Surface surface) {
             this.surface = surface;
@@ -488,7 +483,7 @@ public class DisplayActivity extends Activity implements SurfaceHolder.Callback 
                             + e.getMessage());
                 }
                 if (!running) return;
-                showStatus(true);
+                showStatus(Thread.currentThread(), decoderError == null ? WAITING : decoderError);
                 try {
                     Thread.sleep(RETRY_MS);
                 } catch (InterruptedException e) {
@@ -509,8 +504,10 @@ public class DisplayActivity extends Activity implements SurfaceHolder.Callback 
                 OutputStream out = s.getOutputStream();
                 int[] size = panelSize();
                 DisplayMetrics dm = getResources().getDisplayMetrics();
-                out.write(Wire.hello(size[0], size[1], Math.round(dm.xdpi),
-                        supportedCodecs()));
+                VideoDecoders decoders = new VideoDecoders();
+                int mask = DecoderSelection.advertisedMask(hevcFailed,
+                        codec -> !decoders.candidates(codec, size[0], size[1]).isEmpty());
+                out.write(Wire.hello(size[0], size[1], Math.round(dm.xdpi), mask));
                 out.flush();
 
                 Wire wire = new Wire(s.getInputStream());
@@ -520,23 +517,38 @@ public class DisplayActivity extends Activity implements SurfaceHolder.Callback 
                 ByteBuffer c = wire.view();
                 int version = c.getShort();
                 final int width = c.getInt(), height = c.getInt();
-                int codec = c.get();
                 if (version != Wire.VERSION) {
                     throw new IOException("host speaks v" + version);
                 }
-                Log.i(TAG, "connected: " + width + "x" + height
-                        + (codec == 1 ? " HEVC" : " H.264"));
+                DecoderSelection.Codec codec = DecoderSelection.Codec.fromWire(c.get());
+                Log.i(TAG, "connected: " + width + "x" + height + " " + codec.label);
                 Thread owner = Thread.currentThread();
-                ui.post(() -> {
-                    if (linkThread == owner) resizeVideoSurface(width, height);
-                });
 
                 codecThread = new HandlerThread("codec");
                 codecThread.start();
-                Decoder cb = new Decoder(out);
-                decoder = createDecoder(codec, width, height, cb,
-                        new Handler(codecThread.getLooper()));
-                decoder.start();
+                Handler handler = new Handler(codecThread.getLooper());
+                StartedDecoder started;
+                try {
+                    started = DecoderSelection.start(decoders.candidates(codec, width, height),
+                            (candidate, tuned) -> startDecoder(candidate, tuned,
+                                    decoderFormat(codec.mime, width, height), out, handler, owner));
+                } catch (IOException e) {
+                    if (codec == DecoderSelection.Codec.HEVC) hevcFailed = true;
+                    String error = "Cannot decode " + codec.label + " at " + width + " × " + height
+                            + (codec == DecoderSelection.Codec.HEVC
+                                    ? "\nRestart the host with --codec h264."
+                                    : "\nRestart the host with --codec h264 and a smaller --size.");
+                    if (!error.equals(decoderError)) Log.w(TAG, error, e);
+                    decoderError = error;
+                    return;
+                }
+                if (codec == DecoderSelection.Codec.HEVC) hevcFailed = false;
+                decoderError = null;
+                decoder = started.codec();
+                Decoder cb = started.callback();
+                ui.post(() -> {
+                    if (linkThread == owner) resizeVideoSurface(width, height);
+                });
                 sender = cb;
 
                 while (running && wire.next()) {
@@ -570,33 +582,30 @@ public class DisplayActivity extends Activity implements SurfaceHolder.Callback 
             }
         }
 
-        private MediaCodec createDecoder(int codec, int width, int height,
-                                         MediaCodec.Callback cb, Handler handler)
-                throws IOException {
-            String mime = codec == 1 ? MediaFormat.MIMETYPE_VIDEO_HEVC
-                    : MediaFormat.MIMETYPE_VIDEO_AVC;
-            MediaFormat fmt = decoderFormat(mime, width, height);
-            // Prefer a decoder that advertises low-latency operation; on
-            // Qualcomm that is a separate component (…decoder.low_latency).
-            MediaFormat probe = MediaFormat.createVideoFormat(mime, width, height);
-            probe.setFeatureEnabled(
-                    MediaCodecInfo.CodecCapabilities.FEATURE_LowLatency, true);
-            String name = new MediaCodecList(MediaCodecList.REGULAR_CODECS)
-                    .findDecoderForFormat(probe);
-            MediaCodec decoder = name != null
-                    ? MediaCodec.createByCodecName(name)
-                    : MediaCodec.createDecoderByType(mime);
+        private StartedDecoder startDecoder(DecoderSelection.Candidate candidate, boolean tuned,
+                                            MediaFormat fmt, OutputStream out, Handler handler,
+                                            Thread owner) throws IOException {
+            if (tuned) tuneDecoder(fmt, candidate.name());
+            MediaCodec decoder = MediaCodec.createByCodecName(candidate.name());
+            Decoder cb = new Decoder(out, owner);
             try {
                 decoder.setCallback(cb, handler);   // selects async mode
                 decoder.configure(fmt, surface, null, 0);
+                decoder.start();
             } catch (RuntimeException e) {
-                decoder.release();
+                try {
+                    decoder.release();
+                } catch (RuntimeException releaseError) {
+                    e.addSuppressed(releaseError);
+                }
                 throw e;
             }
-            Log.i(TAG, "decoder " + decoder.getName());
-            return decoder;
+            Log.i(TAG, "decoder " + candidate.name() + (tuned ? " (tuned)" : ""));
+            return new StartedDecoder(decoder, cb);
         }
     }
+
+    private record StartedDecoder(MediaCodec codec, Decoder callback) { }
 
     /**
      * One decoder's callbacks (codec thread) plus the feeding side (link
@@ -604,13 +613,15 @@ public class DisplayActivity extends Activity implements SurfaceHolder.Callback 
      */
     private final class Decoder extends MediaCodec.Callback {
         private final OutputStream out;
+        private final Thread owner;
         private final LinkedBlockingQueue<Integer> freeInputs = new LinkedBlockingQueue<>();
         private final ConcurrentHashMap<Long, Long> arrivedNs = new ConcurrentHashMap<>();
         private volatile MediaCodec.CodecException error;
         private boolean first = true;
 
-        Decoder(OutputStream out) {
+        Decoder(OutputStream out, Thread owner) {
             this.out = out;
+            this.owner = owner;
         }
 
         /** Queue the access unit in {@code wire}; waits for an input buffer. */
@@ -672,7 +683,7 @@ public class DisplayActivity extends Activity implements SurfaceHolder.Callback 
             send(Wire.ack(info.presentationTimeUs, held));
             if (first) {
                 first = false;
-                showStatus(false);
+                showStatus(owner, null);
             }
             if (arrivedNs.size() > 64) arrivedNs.clear();   // frames the codec dropped
         }
