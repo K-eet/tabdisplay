@@ -3,8 +3,8 @@
 Use an Android tablet as a second monitor for a GNOME/Wayland desktop, over USB.
 
 ```
-mutter virtual monitor ──dmabuf──► host/tdcap (VAAPI H.264) ──pipe──► host/tabdisplayd.py
-                                                                            │
+mutter virtual monitor ──PipeWire──► host/tdcap ──pipe──► host/tabdisplayd.py
+                                                                           │
 tablet: MediaCodec + pointer overlay ◄── DisplayActivity ◄── adb reverse ◄── TCP :7070
 ```
 
@@ -18,7 +18,7 @@ Android app suppresses finger events while it sees the pen in range.
 | Piece | What it does |
 |---|---|
 | `host/tabdisplayd.py` | Daemon: adb link, virtual monitor lifecycle, layout, stream relay, stats |
-| `host/tdcap.c` | PipeWire screencast → VAAPI encoder, zero-copy; paces frames to 60 Hz |
+| `host/tdcap.c` | PipeWire screencast → VAAPI (zero-copy capture) or x264 (CPU); paces frames to 60 Hz by default |
 | `host/inputdev.py` | Virtual touchscreen and pen (uinput) fed by the tablet's touch and stylus |
 | `host/scrub.py` | Uses an Xwayland repaint to mitigate stale pointer images |
 | `android/` | Receiver app (`DisplayActivity`, `Wire`) |
@@ -29,7 +29,9 @@ Android app suppresses finger events while it sees the pen in range.
 
 ## Requirements
 
-GNOME Shell 46 on Wayland, a GPU with VAAPI H.264 encode, PipeWire, Xwayland.
+GNOME Shell 46 on Wayland, PipeWire, Xwayland, and either VAAPI encoding
+support or a build of FFmpeg's libavcodec with libx264 enabled (as in Ubuntu's
+packages). HEVC still requires VAAPI.
 
 ```sh
 sudo apt-get install -y build-essential pkg-config adb python3-gi gir1.2-glib-2.0 \
@@ -86,6 +88,20 @@ Every 5 s the daemon logs frame rate, bitrate and latency from PipeWire
 arrival to host receipt of the tablet's decoder-release acknowledgement.
 This includes the acknowledgement's return trip, not panel scan-out.
 
+### Encoder selection
+
+The daemon and capture helper accept `--encoder auto|vaapi|x264`. The default,
+`auto`, tries to open the VAAPI conversion pipeline and encoder at capture
+startup. If that fails for H.264, it uses shared-memory capture and software
+encoding instead. The helper logs the choice and any fallback to stderr.
+`--encoder vaapi` requires hardware; `--encoder x264` skips the hardware probe.
+An explicit `--codec hevc` never falls back to H.264.
+
+x264 uses `ultrafast`, `zerolatency` and no B-frames, and needs even video
+dimensions for YUV420P. As with VAAPI, the
+daemon can request an IDR when a tablet connects. The choice is made before
+PipeWire negotiates buffers; it does not switch encoders after streaming starts.
+
 ## Test
 
 ### Build and unit tests
@@ -93,14 +109,20 @@ This includes the acknowledgement's return trip, not panel scan-out.
 Build and unit-test without a tablet or compositor, from the repo root:
 
 ```sh
-make -C host
+CFLAGS='-O2 -g -Wall -Wextra -Werror' make -C host
 /usr/bin/python3 -m unittest discover -s tests
 (cd android && ./gradlew assembleDebug testDebugUnitTest)
 ```
 
+Host CI tests the fallback with an unavailable VAAPI device: it checks the
+shared-memory buffer request, feeds six synthetic frames through the capture
+helper, and decodes its video records to check the pixels. It also checks that
+a fresh decoder can start at a requested IDR. This does not measure latency,
+CPU load, or the frame rate of a live capture.
+
 ### Host streaming smoke test
 
-On a supported GNOME Wayland session with VAAPI, stop the user service if it
+On a supported GNOME Wayland session, stop the user service if it
 is running so port 7070 is free. Run these commands in separate terminals;
 start the client after the daemon logs that it is listening:
 
@@ -112,6 +134,13 @@ start the client after the daemon logs that it is listening:
 `fakeclient.py` exercises host capture, encoding, and wire framing. Expect
 a nonzero `V` count and `first frame is a keyframe: True`. It does not decode
 or display pixels; verify end-to-end video on the tablet.
+
+Still to verify on real hardware: VAAPI selection and live DMA-BUF import on a
+supported GPU; live Mutter shared-memory capture on a laptop without working
+VAAPI (and with `--encoder x264` on a VAAPI-capable laptop); tablet playback,
+reconnects, and cursor behavior with either backend. Use a representative
+resolution and workload to measure sustained frame rate, CPU use and
+end-to-end latency; no figures for the fallback were measured on the VM.
 
 ### Tablet input check
 

@@ -5,13 +5,18 @@ client's hello unless `--size` overrides it. A socket disconnect leaves the
 monitor up for three seconds to allow reconnection; unplugging the tablet
 or stopping the service can tear it down separately.
 `tdcap` takes PipeWire frames through VAAPI colour conversion and encoding
-without a CPU read-back. The daemon relays the encoded frames over TCP on
+without a CPU read-back, or uses shared-memory capture and x264 on the CPU.
+The daemon relays the encoded frames over TCP on
 `adb reverse`; Android's MediaCodec decodes them into a SurfaceView. Frame
 acknowledgements measure latency and apply backpressure: at four outstanding
 frames, the sender waits up to 500 ms for an ACK before proceeding.
 See the [README](../README.md) for setup and the wire format.
 
 ## Measurements
+
+The live `tdcap` results in this document are for VAAPI, not x264.
+Host CI checks the x264 path with synthetic frames; it does not measure
+live capture frame rate, latency, or CPU load.
 
 Measured November 2026 on a ThinkPad (Ryzen 5 7530U, Radeon "Barcelo", Mesa
 25.2), GNOME Shell 46 / Mutter 46.2 on Wayland; Galaxy Tab S7 FE (SM-T733, Snapdragon 778G,
@@ -28,7 +33,7 @@ After capture, encoding, wire or Android display changes, compare against the
 baseline under the same load. For visual changes, also check a tablet
 screenshot: the cursor bug below showed why logs alone are not enough.
 
-| | old (evdi → pipe → ffmpeg) | new |
+| | old (evdi → pipe → ffmpeg) | tdcap (VAAPI) |
 |---|---|---|
 | Frame rate under load | 44–46 fps | 60.0 fps |
 | Frame rate the compositor could give the app | 45 fps | not limited by us |
@@ -72,8 +77,11 @@ Neither change removed the frame copies.
 
 ## What replaced it
 
-`org.gnome.Mutter.ScreenCast.RecordVirtual` creates a monitor whose frames are
-dmabufs. `tdcap` imports each one into VAAPI, converts and encodes on the GPU.
+`org.gnome.Mutter.ScreenCast.RecordVirtual` creates a monitor and provides its
+frames through PipeWire. `tdcap` probes VAAPI at startup. When available,
+it requests DMA-BUFs, imports them into VAAPI, and converts and encodes on
+the GPU. For H.264, the fallback requests shared-memory frames, converts
+them on the CPU and encodes them with x264. HEVC still requires VAAPI.
 ScreenCast is a private API: changing GNOME versions can change its behaviour
 or break compatibility.
 
@@ -98,8 +106,8 @@ All found by measurement and then confirmed in mutter 46.2's source.
    read-back. The GStreamer pipeline tested on Ubuntu 24.04 did not negotiate
    modifiers and fell back to shared memory (39 fps). PipeWire 1.0.5's
    `pipewiresrc` can offer modifiers with DMA-BUF caps but does not request
-   cursor metadata. `tdcap` explicitly negotiates modifiers and consumes
-   cursor metadata. It prefers the implicit modifier over `LINEAR`.
+   cursor metadata. `tdcap` negotiates modifiers only for VAAPI, preferring
+   the implicit modifier over `LINEAR`. Both backends consume cursor metadata.
 
 2. **Virtual monitors repaint far too often.** Their frame clock has no vblank
    and never gets render-time measurements, so it falls back to "start

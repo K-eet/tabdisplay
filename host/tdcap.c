@@ -1,13 +1,12 @@
 /*
- * tdcap — PipeWire screencast node -> VAAPI H.264/HEVC, zero-copy.
+ * tdcap — PipeWire screencast node -> H.264/HEVC.
  *
  *   tdcap --node N --size WxH [--fps 60] [--refresh 60] [--codec h264|hevc]
  *         [--rc cqp|vbr|cbr] [--qp 24] [--bitrate kbit] [--maxrate kbit]
- *         [--device /dev/dri/renderD128]
+ *         [--encoder auto|vaapi|x264] [--device /dev/dri/renderD128]
  *
- * Frames arrive from the compositor as dmabufs. Each one is imported into
- * VAAPI, converted BGRx->NV12 on the GPU and encoded; pixels never touch
- * system memory.
+ * VAAPI imports dmabufs and converts BGRx to NV12 on the GPU. x264 uses
+ * shared-memory buffers converted from BGRx to YUV420P on the CPU.
  *
  * stdout: a sequence of records, all integers little-endian:
  *     u8 type, u32 payload length, payload
@@ -71,12 +70,12 @@ static struct {
     uint32_t node;
     int width, height, fps;
     int mon_num, mon_den;       /* refresh rate asked of the compositor */
-    const char *codec, *rc, *device;
+    const char *codec, *rc, *device, *encoder;
     int qp, bitrate_k, maxrate_k;
 } opt = {
     .fps = 60, .mon_num = 60, .mon_den = 1, .codec = "h264", .rc = "cqp", .qp = 24,
     .bitrate_k = 20000, .maxrate_k = 40000,
-    .device = "/dev/dri/renderD128",
+    .device = "/dev/dri/renderD128", .encoder = "auto",
 };
 
 static struct pw_thread_loop *loop;
@@ -88,6 +87,7 @@ static struct spa_video_info_raw vfmt;
 static int have_format;
 static pthread_t encoder;
 static int stop_fd;
+static int software;
 
 static AVBufferRef *drm_dev, *drm_frames;
 static AVFilterGraph *graph;
@@ -180,79 +180,101 @@ static void emit(char type, const void *head, size_t head_len,
 }
 
 /* ------------------------------------------------------------------ */
-/* ffmpeg: DRM PRIME -> VAAPI NV12 -> encoder                          */
+/* ffmpeg: frame conversion and encoder setup                          */
 /* ------------------------------------------------------------------ */
 
-static void init_graph(void)
+static int init_drm(void)
 {
-    int err;
-
-    err = av_hwdevice_ctx_create(&drm_dev, AV_HWDEVICE_TYPE_DRM, opt.device,
-                                 NULL, 0);
-    if (err < 0) avdie("open DRM device", err);
+    int err = av_hwdevice_ctx_create(&drm_dev, AV_HWDEVICE_TYPE_DRM,
+                                    opt.device, NULL, 0);
+    if (err < 0) return err;
 
     drm_frames = av_hwframe_ctx_alloc(drm_dev);
+    if (!drm_frames) return AVERROR(ENOMEM);
     AVHWFramesContext *fc = (AVHWFramesContext *)drm_frames->data;
     fc->format = AV_PIX_FMT_DRM_PRIME;
     fc->sw_format = AV_PIX_FMT_BGR0;
     fc->width = opt.width;
     fc->height = opt.height;
-    if ((err = av_hwframe_ctx_init(drm_frames)) < 0)
-        avdie("init DRM frames", err);
+    return av_hwframe_ctx_init(drm_frames);
+}
 
+static int init_graph(void)
+{
     graph = avfilter_graph_alloc();
+    if (!graph) return AVERROR(ENOMEM);
     fsrc = avfilter_graph_alloc_filter(graph, avfilter_get_by_name("buffer"),
                                        "in");
     AVBufferSrcParameters *par = av_buffersrc_parameters_alloc();
-    par->format = AV_PIX_FMT_DRM_PRIME;
+    if (!fsrc || !par) {
+        av_free(par);
+        return AVERROR(ENOMEM);
+    }
+    par->format = software ? AV_PIX_FMT_BGR0 : AV_PIX_FMT_DRM_PRIME;
     par->width = opt.width;
     par->height = opt.height;
     par->time_base = (AVRational){ 1, 1000000 };
     par->hw_frames_ctx = drm_frames;
-    if ((err = av_buffersrc_parameters_set(fsrc, par)) < 0)
-        avdie("buffersrc parameters", err);
+    int err = av_buffersrc_parameters_set(fsrc, par);
     av_free(par);
-    if ((err = avfilter_init_str(fsrc, NULL)) < 0) avdie("buffersrc", err);
+    if (err < 0) return err;
+    if ((err = avfilter_init_str(fsrc, NULL)) < 0) return err;
 
     if ((err = avfilter_graph_create_filter(
              &fsink, avfilter_get_by_name("buffersink"), "out", NULL, NULL,
              graph)) < 0)
-        avdie("buffersink", err);
+        return err;
 
     AVFilterInOut *outputs = avfilter_inout_alloc();
     AVFilterInOut *inputs = avfilter_inout_alloc();
-    outputs->name = av_strdup("in");
-    outputs->filter_ctx = fsrc;
-    inputs->name = av_strdup("out");
-    inputs->filter_ctx = fsink;
-    /* BT.709 limited range, stated explicitly so the tablet's decoder and
-     * the VPP block agree on what the numbers mean. */
-    err = avfilter_graph_parse_ptr(
-        graph,
-        "hwmap=mode=read:derive_device=vaapi,"
-        "scale_vaapi=format=nv12:out_color_matrix=bt709:out_range=limited",
-        &inputs, &outputs, NULL);
-    if (err < 0) avdie("parse filter graph", err);
-    if ((err = avfilter_graph_config(graph, NULL)) < 0)
-        avdie("configure filter graph", err);
+    err = AVERROR(ENOMEM);
+    if (inputs && outputs) {
+        outputs->name = av_strdup("in");
+        outputs->filter_ctx = fsrc;
+        inputs->name = av_strdup("out");
+        inputs->filter_ctx = fsink;
+        if (inputs->name && outputs->name)
+            err = avfilter_graph_parse_ptr(
+                graph, software
+                    ? "scale=out_color_matrix=bt709:out_range=limited,format=yuv420p"
+                    : "hwmap=mode=read:derive_device=vaapi,"
+                      "scale_vaapi=format=nv12:out_color_matrix=bt709:out_range=limited",
+                &inputs, &outputs, NULL);
+    }
     avfilter_inout_free(&inputs);
     avfilter_inout_free(&outputs);
+    return err < 0 ? err : avfilter_graph_config(graph, NULL);
 }
 
-static void init_encoder(void)
+static void check_encoder_option(const char *name, int err)
 {
-    int hevc = !strcmp(opt.codec, "hevc");
-    const AVCodec *codec =
-        avcodec_find_encoder_by_name(hevc ? "hevc_vaapi" : "h264_vaapi");
-    if (!codec) die("encoder for %s not available", opt.codec);
+    if (err < 0) die("cannot set encoder option '%s': %s", name, av_err2str(err));
+}
+
+static void set_encoder_option(AVDictionary **opts, const char *name,
+                               const char *value)
+{
+    check_encoder_option(name, av_dict_set(opts, name, value, 0));
+}
+
+static int init_encoder(const char *name)
+{
+    const AVCodec *codec = avcodec_find_encoder_by_name(name);
+    if (!codec) return AVERROR_ENCODER_NOT_FOUND;
 
     enc = avcodec_alloc_context3(codec);
+    if (!enc) return AVERROR(ENOMEM);
     enc->width = opt.width;
     enc->height = opt.height;
     enc->time_base = (AVRational){ 1, 1000000 };
     enc->framerate = (AVRational){ opt.fps, 1 };
-    enc->pix_fmt = AV_PIX_FMT_VAAPI;
-    enc->hw_frames_ctx = av_buffer_ref(av_buffersink_get_hw_frames_ctx(fsink));
+    enc->pix_fmt = av_buffersink_get_format(fsink);
+    if (!software) {
+        AVBufferRef *frames = av_buffersink_get_hw_frames_ctx(fsink);
+        if (!frames) return AVERROR(EINVAL);
+        enc->hw_frames_ctx = av_buffer_ref(frames);
+        if (!enc->hw_frames_ctx) return AVERROR(ENOMEM);
+    }
     /* The link is reliable and ordered, so there is nothing a periodic
      * keyframe would repair. IDRs are sent on request only (new client);
      * every other frame is a small P-frame. */
@@ -263,18 +285,26 @@ static void init_encoder(void)
     enc->color_trc = AVCOL_TRC_BT709;
     enc->colorspace = AVCOL_SPC_BT709;
     enc->color_range = AVCOL_RANGE_MPEG;
-    if (!hevc)
+    if (!software && codec->id == AV_CODEC_ID_H264)
         enc->profile = FF_PROFILE_H264_HIGH;
 
     AVDictionary *o = NULL;
-    av_dict_set(&o, "async_depth", "1", 0);
-    av_dict_set(&o, "sei", "0", 0);
+    if (software) {
+        set_encoder_option(&o, "preset", "ultrafast");
+        set_encoder_option(&o, "tune", "zerolatency");
+        set_encoder_option(&o, "forced-idr", "1");
+        set_encoder_option(&o, "x264-params", "repeat-headers=1:annexb=1:scenecut=0");
+    } else {
+        set_encoder_option(&o, "async_depth", "1");
+        set_encoder_option(&o, "sei", "0");
+    }
     if (!strcmp(opt.rc, "cqp")) {
-        av_dict_set(&o, "rc_mode", "CQP", 0);
-        av_dict_set_int(&o, "qp", opt.qp, 0);
+        if (!software) set_encoder_option(&o, "rc_mode", "CQP");
+        check_encoder_option("qp", av_dict_set_int(&o, "qp", opt.qp, 0));
     } else {
         int cbr = !strcmp(opt.rc, "cbr");
-        av_dict_set(&o, "rc_mode", cbr ? "CBR" : "VBR", 0);
+        if (!software) set_encoder_option(&o, "rc_mode", cbr ? "CBR" : "VBR");
+        else if (cbr) set_encoder_option(&o, "nal-hrd", "cbr");
         enc->bit_rate = (int64_t)opt.bitrate_k * 1000;
         enc->rc_max_rate =
             (int64_t)(cbr ? opt.bitrate_k : opt.maxrate_k) * 1000;
@@ -282,8 +312,54 @@ static void init_encoder(void)
         enc->rc_buffer_size = enc->rc_max_rate / 4;
     }
     int err = avcodec_open2(enc, codec, &o);
-    if (err < 0) avdie("open encoder", err);
+    const AVDictionaryEntry *unused = av_dict_get(o, "", NULL, AV_DICT_IGNORE_SUFFIX);
+    if (software && err >= 0 && unused)
+        die("unrecognized x264 encoder option '%s'", unused->key);
     av_dict_free(&o);
+    return err;
+}
+
+static void free_encoder(void)
+{
+    avcodec_free_context(&enc);
+    avfilter_graph_free(&graph);
+    av_buffer_unref(&drm_frames);
+    av_buffer_unref(&drm_dev);
+}
+
+static int open_encoder(const char *name)
+{
+    int err = software ? 0 : init_drm();
+    if (err >= 0) err = init_graph();
+    if (err >= 0) err = init_encoder(name);
+    if (err < 0) free_encoder();
+    return err;
+}
+
+static void select_encoder(void)
+{
+    int hevc = !strcmp(opt.codec, "hevc");
+    if (strcmp(opt.encoder, "x264")) {
+        const char *name = hevc ? "hevc_vaapi" : "h264_vaapi";
+        int err = open_encoder(name);
+        if (err >= 0) {
+            fprintf(stderr, "tdcap: using VAAPI encoder (%s) on %s\n",
+                    name, opt.device);
+            return;
+        }
+        if (hevc || !strcmp(opt.encoder, "vaapi")) avdie("VAAPI unavailable", err);
+        char reason[AV_ERROR_MAX_STRING_SIZE];
+        av_strerror(err, reason, sizeof reason);
+        fprintf(stderr, "tdcap: VAAPI unavailable on %s (%s), trying x264\n",
+                opt.device, reason);
+    }
+    if (opt.width % 2 || opt.height % 2)
+        die("x264 requires even dimensions for YUV420P (got %dx%d)",
+            opt.width, opt.height);
+    software = 1;
+    int err = open_encoder("libx264");
+    if (err < 0) avdie("x264 unavailable", err);
+    fprintf(stderr, "tdcap: using x264 encoder (H.264)\n");
 }
 
 static void free_desc(void *opaque, uint8_t *data)
@@ -292,20 +368,27 @@ static void free_desc(void *opaque, uint8_t *data)
     av_free(data);
 }
 
-/* The negotiated packed BGRx format uses one dmabuf block. */
 static int has_video(const struct spa_buffer *b)
 {
     if (b->n_datas != 1) return 0;
     const struct spa_data *d = &b->datas[0];
-    return d->type == SPA_DATA_DmaBuf && d->fd >= 0 && d->chunk &&
-           d->chunk->size != 0 && !(d->chunk->flags & SPA_CHUNK_FLAG_CORRUPTED);
+    const struct spa_chunk *c = d->chunk;
+    if (!c || !c->size || (c->flags & SPA_CHUNK_FLAG_CORRUPTED)) return 0;
+    if (!software) return d->type == SPA_DATA_DmaBuf && d->fd >= 0;
+    if ((d->type != SPA_DATA_MemFd && d->type != SPA_DATA_MemPtr) ||
+        !d->data || !d->maxsize)
+        return 0;
+    uint64_t row_bytes = (uint64_t)opt.width * 4;
+    if (c->stride < 0 || (uint64_t)c->stride < row_bytes) return 0;
+    uint64_t used = (uint64_t)(opt.height - 1) * c->stride + row_bytes;
+    return used <= d->maxsize - (c->offset % d->maxsize) &&
+           used <= c->size;
 }
 
-/* Import one dmabuf and return it converted to an NV12 VAAPI frame. */
-static AVFrame *convert(struct spa_buffer *b, uint64_t ts)
+static void import_dmabuf(AVFrame *in, const struct spa_data *d)
 {
-    struct spa_data *d = &b->datas[0];
     AVDRMFrameDescriptor *desc = av_mallocz(sizeof *desc);
+    if (!desc) die("allocate dmabuf descriptor");
     desc->nb_objects = 1;
     desc->objects[0].fd = d->fd;
     desc->objects[0].size = d->maxsize;
@@ -317,21 +400,41 @@ static AVFrame *convert(struct spa_buffer *b, uint64_t ts)
     desc->layers[0].planes[0].offset = d->chunk->offset;
     desc->layers[0].planes[0].pitch = d->chunk->stride;
 
-    AVFrame *in = av_frame_alloc();
     in->format = AV_PIX_FMT_DRM_PRIME;
-    in->width = opt.width;
-    in->height = opt.height;
-    in->pts = ts;
     in->hw_frames_ctx = av_buffer_ref(drm_frames);
     in->data[0] = (uint8_t *)desc;
     in->buf[0] = av_buffer_create((uint8_t *)desc, sizeof *desc, free_desc,
                                   NULL, 0);
+    if (!in->hw_frames_ctx || !in->buf[0]) die("reference dmabuf");
+}
 
+static void copy_pixels(AVFrame *in, const struct spa_data *d)
+{
+    in->format = AV_PIX_FMT_BGR0;
+    int err = av_frame_get_buffer(in, 0);
+    if (err < 0) avdie("allocate shared-memory frame copy", err);
+    const uint8_t *pixels =
+        (const uint8_t *)d->data + (d->chunk->offset % d->maxsize);
+    for (int y = 0; y < opt.height; y++)
+        memcpy(in->data[0] + (size_t)y * in->linesize[0],
+               pixels + (size_t)y * d->chunk->stride, (size_t)opt.width * 4);
+}
+
+static AVFrame *convert(struct spa_buffer *b, uint64_t ts)
+{
+    AVFrame *in = av_frame_alloc();
+    if (!in) die("allocate input frame");
+    in->width = opt.width;
+    in->height = opt.height;
+    in->pts = ts;
+    if (software) copy_pixels(in, &b->datas[0]);
+    else import_dmabuf(in, &b->datas[0]);
     int err = av_buffersrc_add_frame_flags(fsrc, in, 0);
     av_frame_free(&in);
-    if (err < 0) avdie("import dmabuf", err);
+    if (err < 0) avdie("submit frame for conversion", err);
 
     AVFrame *out = av_frame_alloc();
+    if (!out) die("allocate converted frame");
     err = av_buffersink_get_frame(fsink, out);
     if (err < 0) avdie("convert frame", err);
     out->pts = ts;
@@ -534,11 +637,11 @@ static const struct spa_pod *build_format(struct spa_pod_builder *b,
         b, SPA_FORMAT_mediaType, SPA_POD_Id(SPA_MEDIA_TYPE_video),
         SPA_FORMAT_mediaSubtype, SPA_POD_Id(SPA_MEDIA_SUBTYPE_raw),
         SPA_FORMAT_VIDEO_format, SPA_POD_Id(SPA_VIDEO_FORMAT_BGRx), 0);
-    if (fixed) {
+    if (n_mods && fixed) {
         spa_pod_builder_prop(b, SPA_FORMAT_VIDEO_modifier,
                              SPA_POD_PROP_FLAG_MANDATORY);
         spa_pod_builder_long(b, mods[0]);
-    } else {
+    } else if (n_mods) {
         spa_pod_builder_prop(b, SPA_FORMAT_VIDEO_modifier,
                              SPA_POD_PROP_FLAG_MANDATORY |
                                  SPA_POD_PROP_FLAG_DONT_FIXATE);
@@ -660,6 +763,7 @@ static void on_param_changed(void *data, uint32_t id,
      * pick one and re-announce, as the dmabuf negotiation protocol asks. */
     const struct spa_pod_prop *mp =
         spa_pod_find_prop(param, NULL, SPA_FORMAT_VIDEO_modifier);
+    if (software && mp) die("x264 requires shared-memory capture");
     if (mp && (mp->flags & SPA_POD_PROP_FLAG_DONT_FIXATE)) {
         uint32_t n_vals, choice;
         const struct spa_pod *vals =
@@ -700,7 +804,9 @@ static void on_param_changed(void *data, uint32_t id,
         &b, SPA_TYPE_OBJECT_ParamBuffers, SPA_PARAM_Buffers,
         SPA_PARAM_BUFFERS_buffers, SPA_POD_CHOICE_RANGE_Int(8, 4, 32),
         SPA_PARAM_BUFFERS_blocks, SPA_POD_Int(1),
-        SPA_PARAM_BUFFERS_dataType, SPA_POD_Int(1 << SPA_DATA_DmaBuf));
+        SPA_PARAM_BUFFERS_dataType, SPA_POD_Int(software
+            ? (1 << SPA_DATA_MemFd) | (1 << SPA_DATA_MemPtr)
+            : 1 << SPA_DATA_DmaBuf));
     params[1] = spa_pod_builder_add_object(
         &b, SPA_TYPE_OBJECT_ParamMeta, SPA_PARAM_Meta,
         SPA_PARAM_META_type, SPA_POD_Id(SPA_META_Header),
@@ -715,8 +821,6 @@ static void on_param_changed(void *data, uint32_t id,
     pw_stream_update_params(stream, params, 3);
 
     if (!have_format) {
-        init_graph();
-        init_encoder();
         int err = pthread_create(&encoder, NULL, encoder_thread, NULL);
         if (err) die("cannot start encoder thread: %s", strerror(err));
         have_format = 1;
@@ -736,7 +840,7 @@ static void on_state_changed(void *data, enum pw_stream_state old,
         uint8_t fb[1024];
         struct spa_pod_builder b = SPA_POD_BUILDER_INIT(fb, sizeof fb);
         const struct spa_pod *fp[1];
-        fp[0] = build_format(&b, &chosen_mod, 1, 1, cur_max_fps);
+        fp[0] = build_format(&b, &chosen_mod, software ? 0 : 1, 1, cur_max_fps);
         pw_stream_update_params(stream, fp, 1);
     }
     if (state == PW_STREAM_STATE_ERROR ||
@@ -773,9 +877,12 @@ static void start_stream(void)
     uint8_t buf[2048];
     struct spa_pod_builder b = SPA_POD_BUILDER_INIT(buf, sizeof buf);
     const struct spa_pod *params[1];
-    params[0] = build_format(&b, offered_mods, N_OFFERED, 0, cur_max_fps);
-    if (pw_stream_connect(stream, PW_DIRECTION_INPUT, opt.node,
-                          PW_STREAM_FLAG_AUTOCONNECT, params, 1) < 0)
+    params[0] = build_format(&b, offered_mods, software ? 0 : N_OFFERED,
+                             0, cur_max_fps);
+    enum pw_stream_flags flags = PW_STREAM_FLAG_AUTOCONNECT;
+    if (software) flags |= PW_STREAM_FLAG_MAP_BUFFERS;
+    if (pw_stream_connect(stream, PW_DIRECTION_INPUT, opt.node, flags,
+                          params, 1) < 0)
         die("cannot connect stream to node %u", opt.node);
     pw_thread_loop_unlock(loop);
 }
@@ -792,10 +899,7 @@ static void stop_stream(void)
         pthread_join(encoder, NULL);
     }
     av_frame_free(&pending);
-    avcodec_free_context(&enc);
-    avfilter_graph_free(&graph);
-    av_buffer_unref(&drm_frames);
-    av_buffer_unref(&drm_dev);
+    free_encoder();
     spa_hook_remove(&stream_listener);
     pw_stream_destroy(stream);
     pw_loop_destroy_source(pw_thread_loop_get_loop(loop), pace_timer);
@@ -813,7 +917,8 @@ int main(int argc, char **argv)
         { "fps", 1, 0, 'f' },    { "codec", 1, 0, 'c' },
         { "rc", 1, 0, 'r' },     { "qp", 1, 0, 'q' },
         { "bitrate", 1, 0, 'b' }, { "maxrate", 1, 0, 'm' },
-        { "device", 1, 0, 'd' }, { "refresh", 1, 0, 'R' }, { 0 },
+        { "device", 1, 0, 'd' }, { "refresh", 1, 0, 'R' },
+        { "encoder", 1, 0, 'e' }, { 0 },
     };
     int c;
     while ((c = getopt_long(argc, argv, "", longopts, NULL)) != -1) {
@@ -843,13 +948,19 @@ int main(int argc, char **argv)
         case 'b': opt.bitrate_k = atoi(optarg); break;
         case 'm': opt.maxrate_k = atoi(optarg); break;
         case 'd': opt.device = optarg; break;
+        case 'e': opt.encoder = optarg; break;
         default: die("bad arguments");
         }
     }
-    if (!opt.node || !opt.width || !opt.height)
+    if (!opt.node || opt.width <= 0 || opt.height <= 0)
         die("--node and --size are required");
     if (strcmp(opt.codec, "h264") && strcmp(opt.codec, "hevc"))
         die("bad --codec: expected h264 or hevc");
+    if (strcmp(opt.encoder, "auto") && strcmp(opt.encoder, "vaapi") &&
+        strcmp(opt.encoder, "x264"))
+        die("bad --encoder: expected auto, vaapi or x264");
+    if (!strcmp(opt.encoder, "x264") && strcmp(opt.codec, "h264"))
+        die("bad --encoder: x264 requires --codec h264");
     if (strcmp(opt.rc, "cqp") && strcmp(opt.rc, "vbr") && strcmp(opt.rc, "cbr"))
         die("bad --rc: expected cqp, vbr or cbr");
 
@@ -860,6 +971,7 @@ int main(int argc, char **argv)
     if (flags < 0 || fcntl(STDOUT_FILENO, F_SETFL, flags | O_NONBLOCK) < 0)
         die("set stdout nonblocking: %m");
     av_log_set_level(AV_LOG_WARNING);
+    select_encoder();
     cur_max_fps = SPA_FRACTION(opt.mon_num, opt.mon_den);
     pw_init(NULL, NULL);
     start_stream();
