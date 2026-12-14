@@ -103,7 +103,9 @@ The daemon and capture helper accept `--encoder auto|vaapi|x264`. The default,
 startup. If that fails for H.264, it uses shared-memory capture and software
 encoding instead. The helper logs the choice and any fallback to stderr.
 `--encoder vaapi` requires hardware; `--encoder x264` skips the hardware probe.
-An explicit `--codec hevc` never falls back to H.264.
+`--codec hevc` prefers HEVC during negotiation; the daemon can select H.264 if
+the tablet only advertises H.264. If HEVC is negotiated, the capture helper
+requires VAAPI; it does not fall back to x264 for an HEVC stream.
 
 x264 uses `ultrafast`, `zerolatency` and no B-frames, and needs even video
 dimensions for YUV420P. As with VAAPI, the
@@ -117,8 +119,10 @@ PipeWire negotiates buffers; it does not switch encoders after streaming starts.
 Walk through 20 hardware checks and write a JSON report with machine facts,
 results, and paths to daemon logs and `adb` screenshots. Checks 18–20 cover
 Mutter shared-memory capture with x264, forced x264 playback on the tablet,
-and HEVC-only peer refusal. The last check is skipped as blocked: the current
-daemon replaces the existing peer instead of refusing an incompatible one.
+and HEVC-only peer refusal. Check 20 uses forced x264, injects a synthetic
+HEVC-only peer, and checks that the original tablet still acknowledges decoded
+frames after the refusal. Check 14 checks the negotiated codec, fresh decoder
+ACKs, and whether Android logged a decoder started with low-latency tuning.
 
 ```sh
 /usr/bin/python3 bench/hwcheck.py

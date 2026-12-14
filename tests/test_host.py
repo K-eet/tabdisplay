@@ -498,6 +498,33 @@ class AdbTest(unittest.TestCase):
 
 
 class StatsTest(unittest.TestCase):
+    def test_reports_encoder_provenance_from_records_in_the_snapshot(self):
+        daemon = td.Daemon.__new__(td.Daemon)
+        daemon.stats = td.Stats()
+        daemon.ack_cond = threading.Condition()
+        daemon.record_limit = None
+        daemon.client = object()
+        daemon._reserve_video_frame = Mock(return_value=True)
+        daemon.send = Mock()
+        frame = struct.pack("<QIB", 0, 1, 1)
+
+        def capture(backend):
+            daemon.capture = SimpleNamespace(backend="unknown")
+            daemon.on_record(daemon.capture, b"E", backend)
+            return daemon.capture
+
+        vaapi = capture(b"vaapi")
+        daemon.on_record(vaapi, b"V", frame)
+        old_report = daemon.stats.report()
+        daemon.on_record(vaapi, b"V", frame)
+        x264 = capture(b"x264")
+        daemon.on_record(x264, b"V", frame)
+        self.assertIn("| backend vaapi", old_report)
+        self.assertIn("| backend mixed", daemon.stats.report())
+        daemon.on_record(x264, b"V", frame)
+        self.assertIn("| backend x264", daemon.stats.report())
+        self.assertEqual(daemon.send.call_args_list, [unittest.mock.call(daemon.client, b"V" + frame)] * 4)
+
     def test_reports_nothing_without_frames_and_resets_after_reporting(self):
         s = td.Stats()
         self.assertIsNone(s.report())

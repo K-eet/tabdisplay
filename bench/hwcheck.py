@@ -35,9 +35,11 @@ ACK_LATENCY = "capture_to_decoder_release_ack_ms"
 MOTION_WINDOW = "hwcheck: motion window "
 CONNECTION = "hwcheck: accepted connection "
 DECODER_ACK = "hwcheck: first decoder ACK on connection "
+STREAM_ACK = "hwcheck: decoder ACK on connection "
 CONNECTION_EVENT = rf"{CONNECTION}(?P<accepted>\d+)\b|{DECODER_ACK}(?P<ack>\d+)\b"
 CONNECT_TIMEOUT_S = 25
 ENCODER_LOG = re.compile(r"tdcap: using (VAAPI|x264) encoder")
+STATS_BACKEND = re.compile(r" \| backend (vaapi|x264|mixed|unknown)(?=\s|$)")
 MOTION_DURATION_S = 20
 MIN_MOTION_WINDOWS = 2
 VAAPI_BASELINE_FPS = 60.0
@@ -165,25 +167,18 @@ class CheckSpec:
 
 
 def parse_stats(text: str, peer_type="tablet", *, log_path=None, backend="unknown") -> list[StatsSample]:
-    return [StatsSample(*map(float, match.groups()), peer_type=peer_type, log_path=log_path, backend=backend)
-            for match in STATS.finditer(text)]
+    samples = []
+    for match in STATS.finditer(text):
+        provenance = STATS_BACKEND.match(text, match.end())
+        samples.append(StatsSample(*map(float, match.groups()), peer_type=peer_type,
+                                   log_path=log_path, backend=provenance[1] if provenance else backend))
+    return samples
 
 
 def parse_daemon_stats(log, peer_type, log_path):
-    backend, backends, samples = None, set(), []
-    switched = False
-    for line in log.splitlines():
-        if match := ENCODER_LOG.search(line):
-            observed = match[1].lower()
-            if backend is not None and backend != observed:
-                switched = True
-            backend = observed
-            backends.add(backend)
-        window = parse_stats(line, peer_type, log_path=log_path,
-                             backend="mixed" if switched else backend or "unknown")
-        if window:
-            samples.extend(window)
-            switched = False
+    samples = parse_stats(log, peer_type, log_path=log_path)
+    backends = {match[1].lower() for match in ENCODER_LOG.finditer(log)}
+    backends.update(sample.backend for sample in samples if sample.backend in {"vaapi", "x264"})
     return samples, backends
 
 
@@ -573,7 +568,7 @@ def trace_refinement(td):
     td.Capture = RefinementCapture
 
 
-def trace_connections(td):
+def trace_connections(td, *, all_acks=False):
     read_message = td.read_msg
     peers = itertools.count(1)
     active = threading.local()
@@ -591,11 +586,14 @@ def trace_connections(td):
                     active.accepted = True
                     td.log.info("%s%d", CONNECTION, active.id)
         kind, payload = read_message(conn)
-        if active.accepted and not active.acknowledged and kind == "A" and len(payload) >= 12:
+        if active.accepted and (all_acks or not active.acknowledged) and kind == "A" and len(payload) >= 12:
             with active.daemon.ack_cond:
                 if active.daemon.client is conn:
-                    active.acknowledged = True
-                    td.log.info("%s%d", DECODER_ACK, active.id)
+                    if not active.acknowledged:
+                        active.acknowledged = True
+                        td.log.info("%s%d", DECODER_ACK, active.id)
+                    if all_acks:
+                        td.log.info("%s%d", STREAM_ACK, active.id)
         return kind, payload
 
     td.Daemon, td.read_msg = ConnectionTraceDaemon, read_with_trace
@@ -665,8 +663,8 @@ def trace_daemon(mode, directory):
         trace_late_layout(td)
     elif mode == "stalled-write":
         trace_stalled_write(td)
-    if mode in {"cursor", "reconnect"}:
-        trace_connections(td)
+    if mode in {"cursor", "reconnect", "codec", "hevc-refusal"}:
+        trace_connections(td, all_acks=mode == "hevc-refusal")
     del sys.argv[1:4]
     return td.main()
 
@@ -768,19 +766,19 @@ def motion(ctx, label, seconds):
     return start, end
 
 
-def hello(version=None, width=2560, height=1600):
+def hello(version=None, width=2560, height=1600, codecs=3):
     if version is None:
         version = daemon_module().VERSION
-    return record(b"H", b"TABD" + struct.pack("<HIIII", version, width, height, 244, 3))
+    return record(b"H", b"TABD" + struct.pack("<HIIII", version, width, height, 244, codecs))
 
 
-def connect_peer(receive_buffer=None):
+def connect_peer(receive_buffer=None, *, port=SYNTHETIC_PORT):
     peer = socket.socket()
     try:
         peer.settimeout(10)
         if receive_buffer is not None:
             peer.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, receive_buffer)
-        peer.connect(("127.0.0.1", SYNTHETIC_PORT))
+        peer.connect(("127.0.0.1", port))
     except BaseException:
         peer.close()
         raise
@@ -1091,19 +1089,27 @@ def check_pointer(ctx):
 def check_tablet_codecs(ctx):
     missing_low_latency = []
     for codec, label in (("h264", "H.264"), ("hevc", "HEVC")):
-        ctx.tablet()
+        stop_app(ctx, f"{codec}-stop")
         since = tablet_time(ctx, f"{codec}-clock")
-        with ctx.daemon(codec, "--codec", codec) as log:
-            wait_stream(ctx, log)
+        with ctx.daemon(codec, "--codec", codec, trace="codec") as log:
+            launch_app(ctx, f"{codec}-start")
+            wait_connected_stream(ctx, log)
             evidence = logcat(ctx, f"{codec}-logcat", since)
-            require(re.search(rf"connected: \d+x\d+ {re.escape(label)}", evidence),
-                    f"Android did not report {label} decoding")
-            if not re.search(r"decoder \S*low[_.-]?latency", evidence, re.I):
+            negotiated = re.findall(r"tablet connected: .*; selected codec (\w+) \(", read_log(log))
+            require(negotiated and negotiated[-1] == codec,
+                    f"Requested {label}, but the daemon negotiated {negotiated[-1] if negotiated else 'no codec'}")
+            sessions = list(re.finditer(r"\btabdisplay\s*:\s+connected: \d+x\d+ (H\.264|HEVC)[^\S\n]*$",
+                                        evidence, re.M))
+            require(sessions and sessions[-1][1] == label, f"Android did not report a current {label} session")
+            decoders = re.findall(r"\btabdisplay\s*:\s+decoder (\S+)( \(tuned\))?[^\S\n]*$",
+                                  evidence[sessions[-1].end():], re.M)
+            require(decoders, f"Android did not report a started {label} decoder")
+            if not decoders[-1][1]:
                 missing_low_latency.append(label)
             ctx.ready(f"Move a window on the tablet display and inspect {label} video for corruption or black frames.")
     verdict = ctx.judge("Did both codecs display clean video?")
     if verdict[0] == "pass" and missing_low_latency:
-        return "skip", "Low-latency component not confirmed for " + ", ".join(missing_low_latency)
+        return "skip", "Low-latency configuration not confirmed for " + ", ".join(missing_low_latency)
     return verdict
 
 
@@ -1214,15 +1220,17 @@ def motion_trial(ctx, backend):
         windows = motion_samples(read_log(log), start, end)
     for window in windows:
         if window["stats"]:
-            window["stats"] = {**window["stats"], "backend": backend,
+            window["stats"] = {**window["stats"],
                                "log_path": str(log.relative_to(log.parent.parent))}
     samples = [StatsSample.from_dict(window["stats"]) for window in windows if window["stats"]]
     measurement = ctx.measurements[backend]
-    measurement.update(benchmark_measurements(samples))
     measurement.update(workload={"start": start, "end": end}, complete_windows=len(windows),
                        windows=windows)
     require(len(windows) >= MIN_MOTION_WINDOWS,
             f"Expected at least two complete motion stats windows; recorded {len(windows)}")
+    require(all(sample.backend == backend for sample in samples),
+            f"Motion stats for {backend} contain mixed, unknown, or unexpected encoder provenance.")
+    measurement.update(benchmark_measurements(samples))
     durations = [window["end"] - window["start"] for window in windows]
     elapsed = sum(durations)
     measurement["min_window_acks_per_second"] = min(window["ack_count"] / duration
@@ -1280,9 +1288,23 @@ def check_forced_x264(ctx):
 
 
 def check_hevc_refusal(ctx):
-    raise CheckSkipped("Blocked on peer refusal: the current daemon replaces the active tablet instead of "
-                       "rejecting an incompatible HEVC-only peer. Once supported, verify the new peer "
-                       "is rejected and decoder-release ACKs continue from the original tablet.")
+    hevc_mask = 1 << daemon_module().CODEC_IDS["hevc"]
+    with ctx.daemon("hevc-refusal", "--encoder", "x264", trace="hevc-refusal") as log:
+        launch_app(ctx, "hevc-refusal-start")
+        peer_id = wait_connected_stream(ctx, log)
+        offset = len(read_log(log))
+        ctx.say("Injecting a synthetic HEVC-only peer; the real tablet should stay connected.")
+        with connect_peer(port=PORT) as peer:
+            peer.sendall(hello(codecs=hevc_mask))
+            require(peer.recv(1) == b"", "The daemon did not close the synthetic HEVC-only connection")
+        rejection = ctx.wait(log, rf"rejected connection: no common video codec \(tablet mask 0x{hevc_mask:x}; x264: h264\)",
+                             offset)
+        offset += rejection.end()
+        ctx.ready("Move a window on the tablet display to generate fresh frames on the original connection.")
+        for _ in range(2):
+            ack = ctx.wait(log, rf"{STREAM_ACK}{peer_id}\b", offset)
+            offset += ack.end()
+    return "The synthetic HEVC-only peer was refused; the original tablet continued sending decoder-release ACKs."
 
 
 CAPTURE = "Laptop — capture helper (GNOME and VAAPI)"
@@ -1308,7 +1330,7 @@ CHECKS = (
     CheckSpec(17, "motion-benchmark", "All", "VAAPI baseline and x264 motion comparison: fps, ACK latency, and CPU", check_motion),
     CheckSpec(18, "shm-x264", "Encoder and peer compatibility", "Mutter shared-memory capture with x264", check_shm_x264),
     CheckSpec(19, "forced-x264", "Encoder and peer compatibility", "Forced x264 stream decoded on the tablet", check_forced_x264),
-    CheckSpec(20, "hevc-refusal", "Encoder and peer compatibility", "HEVC-only peer refused without interrupting the existing tablet (blocked)", check_hevc_refusal),
+    CheckSpec(20, "hevc-refusal", "Encoder and peer compatibility", "HEVC-only peer refused without interrupting the existing tablet", check_hevc_refusal),
 )
 
 

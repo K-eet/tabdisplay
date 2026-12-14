@@ -244,6 +244,11 @@ static void *exercise_stream(void *unused)
         for (int y = 0; y < HEIGHT; y++)
             memset(pixels + OFFSET + y * STRIDE, shade, WIDTH * 4);
         submit_pixels(&pw_buffer);
+        if (i == 0) {
+            uint8_t encoder_record[9];
+            read_record_bytes(encoder_record, sizeof encoder_record);
+            assert(memcmp(encoder_record, "E\4\0\0\0x264", sizeof encoder_record) == 0);
+        }
         check_video(dec, packet, frame, shade, i == 0);
     }
 

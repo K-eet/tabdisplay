@@ -301,6 +301,7 @@ class Capture:
         self.args = args
         self.size = (width, height)
         self.codec = codec
+        self.backend = "unknown"
         self.layout = layout
         self.on_record = on_record
         self.on_exit = on_exit
@@ -434,6 +435,7 @@ class Stats:
         self.encode = []
         self.rtt = []
         self.relay = []
+        self.backends = set()
         self.t0 = time.monotonic()
 
     def report(self):
@@ -443,6 +445,7 @@ class Stats:
             rtt = self.rtt
             relay = self.relay
             frames, nbytes = self.frames, self.bytes
+            backend = next(iter(self.backends), "unknown") if len(self.backends) <= 1 else "mixed"
             self.reset()
         if not frames:
             return None
@@ -456,13 +459,13 @@ class Stats:
             return v[min(len(v) - 1, int(len(v) * p))] / 1000 if v else 0.0
 
         return ("%.1f fps, %.1f Mbit/s | capture->on-screen ms: p50 %.1f "
-                "p95 %.1f max %.1f | encode %.1f, relay %.1f, tablet %.1f, link rtt %.1f" % (
+                "p95 %.1f max %.1f | encode %.1f, relay %.1f, tablet %.1f, link rtt %.1f | backend %s" % (
                     frames / dt, nbytes * 8 / dt / 1e6, pct(lat, .5),
                     pct(lat, .95), pct(lat, 1.0),
                     sum(enc) / max(1, len(enc)) / 1000,
                     sum(relay) / max(1, len(relay)) / 1000,
                     sorted(held)[len(held) // 2] / 1000 if held else 0.0,
-                    min(rtt) / 1000 if rtt else 0.0))
+                    min(rtt) / 1000 if rtt else 0.0, backend))
 
 
 class Daemon:
@@ -522,6 +525,10 @@ class Daemon:
         with self.ack_cond:
             if self.capture is not source:
                 return
+            if kind == b"E":
+                if body in (b"vaapi", b"x264"):
+                    source.backend = body.decode("ascii")
+                return
             client = self.client
             if self.record_limit is not None and len(body) > self.record_limit:
                 if kind == b"V" and not self.client_synced and not (body[12] & 1):
@@ -557,6 +564,7 @@ class Daemon:
             if not self._reserve_video_frame(source, client, bool(body[12] & 1)):
                 return
             with self.stats.lock:
+                self.stats.backends.add(source.backend)
                 self.stats.frames += 1
                 self.stats.bytes += len(body)
                 self.stats.encode.append(struct.unpack_from("<I", body, 8)[0])
@@ -564,6 +572,7 @@ class Daemon:
         if kind == b"V":
             ts, spent = struct.unpack_from("<QI", body)
             with self.stats.lock:
+                self.stats.backends.add(source.backend)
                 self.stats.relay.append(
                     time.monotonic_ns() // 1000 - ts - spent)
 
@@ -719,25 +728,31 @@ class Daemon:
             while True:
                 kind, payload = read_msg(conn)
                 if kind == "A" and len(payload) >= 12:
+                    ts, held = struct.unpack_from("<QI", payload)
+                    now = time.monotonic_ns() // 1000
                     with self.ack_cond:
                         if self.client is not conn:
                             break
                         self.acked += 1
                         self.ack_cond.notify_all()
-                    ts, held = struct.unpack_from("<QI", payload)
-                    now = time.monotonic_ns() // 1000
-                    with self.stats.lock:
-                        self.stats.latency.append(now - ts)
-                        self.stats.held.append(held)
+                        with self.stats.lock:
+                            if self.capture is not None:
+                                self.stats.backends.add(self.capture.backend)
+                            self.stats.latency.append(now - ts)
+                            self.stats.held.append(held)
                 elif kind in "FN":
                     devices = self.input
                     if devices is not None:
                         devices.handle(kind, payload)
                 elif kind == "T" and len(payload) >= 8:
                     sent_at = struct.unpack_from("<Q", payload)[0]
-                    with self.stats.lock:
-                        self.stats.rtt.append(
-                            time.monotonic_ns() // 1000 - sent_at)
+                    with self.ack_cond:
+                        if self.client is not conn:
+                            break
+                        with self.stats.lock:
+                            if self.capture is not None:
+                                self.stats.backends.add(self.capture.backend)
+                            self.stats.rtt.append(time.monotonic_ns() // 1000 - sent_at)
         except (OSError, ConnectionError):
             pass
         self.drop_client(conn, "connection closed")

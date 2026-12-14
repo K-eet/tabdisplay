@@ -10,6 +10,7 @@
  *
  * stdout: a sequence of records, all integers little-endian:
  *     u8 type, u32 payload length, payload
+ *   'E' encoder  ASCII "vaapi" or "x264", once before media records
  *   'V' video   u64 capture time (CLOCK_MONOTONIC us), u32 us spent between
  *               capture and packet out, u8 flags (1 = keyframe),
  *               then one Annex B access unit
@@ -972,6 +973,8 @@ int main(int argc, char **argv)
         die("set stdout nonblocking: %m");
     av_log_set_level(AV_LOG_WARNING);
     select_encoder();
+    const char *backend = software ? "x264" : "vaapi";
+    emit('E', backend, strlen(backend), NULL, 0);
     cur_max_fps = SPA_FRACTION(opt.mon_num, opt.mon_den);
     pw_init(NULL, NULL);
     start_stream();

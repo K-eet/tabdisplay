@@ -76,10 +76,10 @@ class CheckRegistryTest(unittest.TestCase):
 
 class StatsTest(unittest.TestCase):
     @staticmethod
-    def window(start, end, frames=True):
+    def window(start, end, frames=True, backend="vaapi"):
         return {"start": start, "end": end, "ack_count": 300 if frames else 0,
                 "cpu_seconds": {"tdcap": 7.5, "tabdisplayd": 1.0},
-                "stats": hw.parse_stats(STAT)[0].to_dict() if frames else None}
+                "stats": hw.parse_stats(STAT, backend=backend)[0].to_dict() if frames else None}
 
     def test_parse_real_log_prefix_and_optional_in_flight_suffix(self):
         log = f"2026-11-25 12:00:00,417 INFO  {STAT} | in flight 1\nnot a stats line\n{STAT}\n"
@@ -92,13 +92,14 @@ class StatsTest(unittest.TestCase):
                      STAT.replace("60.0", "-60.0"), STAT.replace("39.6", "39..6")):
             self.assertEqual(hw.parse_stats(text), [], text)
 
-    def test_backend_switch_marks_only_the_next_reported_window_mixed(self):
+    def test_backend_snapshot_wins_when_report_prints_after_new_encoder_starts(self):
         vaapi = "tdcap: using VAAPI encoder (h264_vaapi)"
         x264 = "tdcap: using x264 encoder (H.264)"
-        log = "\n".join((vaapi, STAT, x264, STAT, STAT, x264, STAT, vaapi, x264, STAT, STAT))
+        log = "\n".join((vaapi, x264, *(f"{STAT} | backend {backend} | in flight 1"
+                                       for backend in ("vaapi", "mixed", "x264")), STAT))
         samples, observed = hw.parse_daemon_stats(log, "tablet", "trial/daemon.log")
         self.assertEqual([sample.backend for sample in samples],
-                         ["vaapi", "mixed", "x264", "x264", "mixed", "x264"])
+                         ["vaapi", "mixed", "x264", "unknown"])
         self.assertEqual(observed, {"vaapi", "x264"})
 
     def test_motion_only_compares_full_windows_from_during_the_load(self):
@@ -129,9 +130,10 @@ class StatsTest(unittest.TestCase):
 
     def test_motion_check_requires_two_complete_windows(self):
         for count in (0, 1, 2):
-            windows = [self.window(i, i + 5) for i in (5, 10)][:count]
+            trials = [[self.window(i, i + 5, backend=backend) for i in (5, 10)][:count]
+                      for backend in ("vaapi", "x264")]
             with self.subTest(count=count), patch.object(hw, "motion", return_value=(1, 20)) as motion, \
-                    patch.object(hw, "read_log"), patch.object(hw, "motion_samples", return_value=windows):
+                    patch.object(hw, "read_log"), patch.object(hw, "motion_samples", side_effect=trials):
                 ctx = Mock(spec=hw.CheckSession)
                 ctx.daemon.return_value = nullcontext(Path("daemon.log"))
                 ctx.measurements = {}
@@ -157,15 +159,18 @@ class StatsTest(unittest.TestCase):
     def test_motion_checks_zero_ack_windows_but_only_applies_vaapi_baseline_to_vaapi(self):
         slow = self.window(5, 10)
         slow["stats"]["fps"] = 30
+        slow_x264 = {**slow, "stats": {**slow["stats"], "backend": "x264"}}
         quiet = self.window(10, 15, frames=False)
         low_acks = {**self.window(10, 15), "ack_count": 100}
+        mixed = self.window(10, 15, backend="mixed")
         ctx = Mock(spec=hw.CheckSession)
         ctx.measurements = {"vaapi": {}, "x264": {}}
         ctx.daemon.return_value = nullcontext(Path("daemon.log"))
         ctx.say = Mock()
         with patch.object(hw, "motion", return_value=(1, 20)), patch.object(hw, "read_log"), \
                 patch.object(hw, "motion_samples", side_effect=[
-                    [slow, slow], [slow, slow], [slow, quiet], [self.window(5, 10), low_acks],
+                    [slow, slow], [slow_x264, slow_x264], [slow_x264, quiet],
+                    [self.window(5, 10), low_acks], [self.window(5, 10), mixed],
                 ]):
             with self.assertRaisesRegex(OSError, "VAAPI baseline"):
                 hw.motion_trial(ctx, "vaapi")
@@ -173,6 +178,8 @@ class StatsTest(unittest.TestCase):
             with self.assertRaisesRegex(OSError, "no frames or decoder-release ACKs"):
                 hw.motion_trial(ctx, "x264")
             with self.assertRaisesRegex(OSError, "ACK/s in every window"):
+                hw.motion_trial(ctx, "vaapi")
+            with self.assertRaisesRegex(OSError, "mixed, unknown, or unexpected"):
                 hw.motion_trial(ctx, "vaapi")
 
     def test_motion_refuses_to_measure_without_selected_backend_evidence(self):
@@ -235,7 +242,7 @@ class ReportTest(unittest.TestCase):
     def test_cli_saves_a_check_before_quit_and_resumes_in_same_report(self):
         def first(ctx):
             path = ctx.directory / "daemon.log"
-            path.write_text("tdcap: using x264 encoder\n" + STAT)
+            path.write_text("tdcap: using x264 encoder\n" + STAT + " | backend x264")
             ctx.daemon_logs[path] = "tablet"
             return "first passed"
 
@@ -380,7 +387,7 @@ class ReportTest(unittest.TestCase):
 
             def daemon_process(_args, path):
                 backend = "VAAPI" if path.stem == "vaapi" else "x264"
-                path.write_text(f"tdcap: using {backend} encoder\n" + STAT)
+                path.write_text(f"tdcap: using {backend} encoder\n{STAT} | backend {backend.lower()}")
                 return nullcontext(Mock(returncode=0))
 
             runner.process.side_effect = daemon_process
@@ -582,8 +589,80 @@ class HardwareHelpersTest(unittest.TestCase):
         ctx.wait.side_effect = OSError("No decoder-release ACK")
         with self.assertRaises(OSError):
             hw.check_shm_x264(ctx)
-        with self.assertRaisesRegex(hw.CheckSkipped, "Blocked on peer refusal"):
-            hw.check_hevc_refusal(ctx)
+
+    def test_hevc_refusal_requires_eof_and_two_fresh_acks_from_the_original_tablet(self):
+        td = hw.daemon_module()
+        mask = 1 << td.CODEC_IDS["hevc"]
+        log = Path("hevc-refusal.log")
+        start = f"{hw.CONNECTION}1\n{hw.DECODER_ACK}1\n{hw.STREAM_ACK}1\n"
+        refusal = f"rejected connection: no common video codec (tablet mask 0x{mask:x}; x264: h264)\n"
+        ack = f"{hw.STREAM_ACK}1\n"
+        for reply, suffix, error in (
+            (b"", refusal + ack * 2, None),
+            (b"C", refusal + ack * 2, "did not close"),
+            (b"", ack * 2, "rejected connection"),
+            (b"", refusal + f"{hw.CONNECTION}3\n{hw.STREAM_ACK}3\n" * 2, "decoder ACK on connection 1"),
+            (b"", refusal + ack, "decoder ACK on connection 1"),
+        ):
+            with self.subTest(reply=reply, suffix=suffix):
+                ctx = Mock(spec=hw.CheckSession)
+                ctx.say = Mock()
+                ctx.daemon.return_value = nullcontext(log)
+                synthetic = Mock()
+                synthetic.recv.return_value = reply
+
+                def wait(_log, pattern, offset=0, **_kwargs):
+                    text = start if not synthetic.sendall.called else start + suffix
+                    if found := re.search(pattern, text[offset:]):
+                        return found
+                    raise OSError(pattern)
+
+                ctx.wait.side_effect = wait
+                with patch.object(hw, "connect_peer", return_value=nullcontext(synthetic)) as connect, \
+                        patch.object(hw, "launch_app"), patch.object(hw, "read_log", return_value=start):
+                    if error:
+                        with self.assertRaisesRegex(OSError, error):
+                            hw.check_hevc_refusal(ctx)
+                    else:
+                        self.assertIn("original tablet continued", hw.check_hevc_refusal(ctx))
+                ctx.daemon.assert_called_once_with("hevc-refusal", "--encoder", "x264", trace="hevc-refusal")
+                connect.assert_called_once_with(port=hw.PORT)
+                frame, = synthetic.sendall.call_args.args
+                self.assertEqual(td.parse_hello(frame[5:])[-1], mask)
+
+    def test_codec_check_uses_negotiation_and_current_tuned_decoder_with_fresh_ack(self):
+        def session(label, decoder):
+            return f"I tabdisplay: connected: 1920x1080 {label}\nI tabdisplay: decoder {decoder}\n"
+
+        tuned = session("HEVC", "c2.vendor.hevc.decoder (tuned)")
+        plain = session("HEVC", "c2.vendor.low_latency.decoder")
+        h264 = session("H.264", "c2.vendor.avc.decoder (tuned)")
+        for negotiated, evidence, ack_error, expected in (
+            ("hevc", tuned, None, "pass"),
+            ("hevc", tuned + plain, None, "skip"),
+            ("h264", tuned, None, "negotiated h264"),
+            ("hevc", tuned, OSError("No fresh ACK"), "No fresh ACK"),
+        ):
+            with self.subTest(negotiated=negotiated, evidence=evidence, ack_error=ack_error):
+                ctx = Mock(spec=hw.CheckSession)
+                ctx.daemon.side_effect = [nullcontext(Path(f"{codec}.log")) for codec in ("h264", "hevc")]
+                ctx.judge.return_value = ("pass", "")
+
+                def daemon_log(path):
+                    selected = "h264" if path.stem == "h264" else negotiated
+                    return f"tablet connected: 1920x1080, 244 dpi; selected codec {selected} (requested {path.stem}, tablet mask 0x3)"
+
+                with patch.object(hw, "stop_app"), patch.object(hw, "launch_app"), \
+                        patch.object(hw, "tablet_time", return_value="now"), \
+                        patch.object(hw, "logcat", side_effect=[h264, evidence]), \
+                        patch.object(hw, "read_log", side_effect=daemon_log), \
+                        patch.object(hw, "wait_connected_stream", side_effect=["1", ack_error or "1"]) as ack:
+                    if expected in {"pass", "skip"}:
+                        self.assertEqual(hw.check_tablet_codecs(ctx)[0], expected)
+                    else:
+                        with self.assertRaisesRegex(OSError, expected):
+                            hw.check_tablet_codecs(ctx)
+                self.assertEqual(ack.call_args_list, [call(ctx, Path("h264.log")), call(ctx, Path("hevc.log"))])
 
     def test_idle_refinement_uses_the_owners_verdict_for_both_modes(self):
         ctx = Mock(spec=hw.CheckSession)
