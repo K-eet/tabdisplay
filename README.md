@@ -85,3 +85,7 @@ are defined in `host/tdcap.c`. Daemon and app must be the same version; a
 mismatch is refused at the hello.
 
 The daemon listens on `127.0.0.1` only; the stream is unauthenticated.
+
+## License
+
+MIT, see [LICENSE](LICENSE).
