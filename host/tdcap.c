@@ -34,6 +34,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <getopt.h>
+#include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -41,6 +42,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/eventfd.h>
 #include <sys/uio.h>
 #include <time.h>
 #include <unistd.h>
@@ -78,10 +80,14 @@ static struct {
 };
 
 static struct pw_thread_loop *loop;
+static struct pw_context *context;
+static struct pw_core *core;
 static struct pw_stream *stream;
 static struct spa_hook stream_listener;
 static struct spa_video_info_raw vfmt;
 static int have_format;
+static pthread_t encoder;
+static int stop_fd;
 
 static AVBufferRef *drm_dev, *drm_frames;
 static AVFilterGraph *graph;
@@ -96,6 +102,7 @@ static int want_idr = 1, want_refine, quitting;
 static uint64_t n_captured, n_dropped;
 
 static pthread_mutex_t out_lock = PTHREAD_MUTEX_INITIALIZER;
+static int output_stopped;
 
 static void die(const char *fmt, ...)
 {
@@ -122,7 +129,18 @@ static uint64_t now_us(void)
     return (uint64_t)ts.tv_sec * 1000000u + ts.tv_nsec / 1000;
 }
 
-/* Write one record; exits the process if stdout is gone. */
+static int wait_for_output(void)
+{
+    struct pollfd fds[] = {
+        { .fd = STDOUT_FILENO, .events = POLLOUT },
+        { .fd = stop_fd, .events = POLLIN },
+    };
+    if (poll(fds, 2, -1) < 0 && errno != EINTR)
+        die("poll stdout: %m");
+    return fds[1].revents == 0;
+}
+
+/* Write one record unless shutdown interrupts a blocked write. */
 static void emit(char type, const void *head, size_t head_len,
                  const void *body, size_t body_len)
 {
@@ -135,11 +153,15 @@ static void emit(char type, const void *head, size_t head_len,
     };
     pthread_mutex_lock(&out_lock);
     int idx = 0;
-    while (idx < 3) {
+    while (!output_stopped && idx < 3) {
         if (iov[idx].iov_len == 0) { idx++; continue; }
         ssize_t n = writev(STDOUT_FILENO, iov + idx, 3 - idx);
         if (n < 0) {
             if (errno == EINTR) continue;
+            if (errno == EAGAIN) {
+                output_stopped = !wait_for_output();
+                continue;
+            }
             _exit(0);               /* reader went away: normal shutdown */
         }
         while (n > 0 && idx < 3) {
@@ -270,6 +292,15 @@ static void free_desc(void *opaque, uint8_t *data)
     av_free(data);
 }
 
+/* The negotiated packed BGRx format uses one dmabuf block. */
+static int has_video(const struct spa_buffer *b)
+{
+    if (b->n_datas != 1) return 0;
+    const struct spa_data *d = &b->datas[0];
+    return d->type == SPA_DATA_DmaBuf && d->fd >= 0 && d->chunk &&
+           d->chunk->size != 0 && !(d->chunk->flags & SPA_CHUNK_FLAG_CORRUPTED);
+}
+
 /* Import one dmabuf and return it converted to an NV12 VAAPI frame. */
 static AVFrame *convert(struct spa_buffer *b, uint64_t ts)
 {
@@ -278,12 +309,9 @@ static AVFrame *convert(struct spa_buffer *b, uint64_t ts)
     desc->nb_objects = 1;
     desc->objects[0].fd = d->fd;
     desc->objects[0].size = d->maxsize;
-    desc->objects[0].format_modifier =
-vfmt.modifier;
+    desc->objects[0].format_modifier = vfmt.modifier;
     desc->nb_layers = 1;
-    desc->layers[0].format =
-        vfmt.format == SPA_VIDEO_FORMAT_BGRA ? DRM_FORMAT_ARGB8888
-                                             : DRM_FORMAT_XRGB8888;
+    desc->layers[0].format = DRM_FORMAT_XRGB8888;
     desc->layers[0].nb_planes = 1;
     desc->layers[0].planes[0].object_index = 0;
     desc->layers[0].planes[0].offset = d->chunk->offset;
@@ -360,6 +388,8 @@ static void *encoder_thread(void *arg)
         av_frame_free(&last);
         last = f;
     }
+    av_frame_free(&last);
+    av_packet_free(&pkt);
     return NULL;
 }
 
@@ -367,12 +397,64 @@ static void *encoder_thread(void *arg)
 /* PipeWire                                                            */
 /* ------------------------------------------------------------------ */
 
+static void handle_bitmap(const struct spa_meta *meta,
+                          const struct spa_meta_cursor *c)
+{
+    if (c->bitmap_offset < sizeof *c || c->bitmap_offset > meta->size ||
+        meta->size - c->bitmap_offset < sizeof(struct spa_meta_bitmap))
+        return;
+    size_t available = meta->size - c->bitmap_offset;
+    const uint8_t *data = SPA_PTROFF(meta->data, c->bitmap_offset, uint8_t);
+    struct spa_meta_bitmap bm;
+    memcpy(&bm, data, sizeof bm);
+    struct __attribute__((packed)) {
+        uint32_t w, h;
+        int32_t hx, hy;
+    } s = { bm.size.width, bm.size.height, c->hotspot.x, c->hotspot.y };
+    int rgba_format = bm.format == SPA_VIDEO_FORMAT_RGBA ||
+                      bm.format == SPA_VIDEO_FORMAT_BGRA;
+    int valid_offset = bm.offset >= sizeof bm && bm.offset <= available;
+    /* Mutter's empty sprite has no dimensions or rows, but may name a format. */
+    if (!s.w && !s.h && !bm.stride &&
+        ((!bm.offset && !bm.format) ||
+         (rgba_format && (!bm.offset || valid_offset)))) {
+        emit('S', &s, sizeof s, NULL, 0);
+        return;
+    }
+    if (!s.w || !s.h || s.w > CURSOR_MAX || s.h > CURSOR_MAX ||
+        !rgba_format || !valid_offset)
+        return;
+    size_t row_size = (size_t)s.w * 4;
+    if (bm.stride < (int32_t)row_size ||
+        (uint64_t)(s.h - 1) * bm.stride + row_size > available - bm.offset)
+        return;
+    size_t n = row_size * s.h;
+    uint8_t *rgba = malloc(n);
+    if (!rgba) return;
+    for (uint32_t y = 0; y < s.h; y++) {
+        const uint8_t *row = data + bm.offset + (size_t)y * bm.stride;
+        uint8_t *dst = rgba + (size_t)y * row_size;
+        if (bm.format == SPA_VIDEO_FORMAT_BGRA) {
+            for (uint32_t x = 0; x < s.w; x++) {
+                dst[x * 4 + 0] = row[x * 4 + 2];
+                dst[x * 4 + 1] = row[x * 4 + 1];
+                dst[x * 4 + 2] = row[x * 4 + 0];
+                dst[x * 4 + 3] = row[x * 4 + 3];
+            }
+        } else {
+            memcpy(dst, row, row_size);
+        }
+    }
+    emit('S', &s, sizeof s, rgba, n);
+    free(rgba);
+}
+
 static void handle_cursor(struct spa_buffer *b)
 {
     static int was_visible = -1;
-    struct spa_meta_cursor *c =
-        spa_buffer_find_meta_data(b, SPA_META_Cursor, sizeof *c);
-    if (!c) return;
+    const struct spa_meta *meta = spa_buffer_find_meta(b, SPA_META_Cursor);
+    if (!meta || meta->size < sizeof(struct spa_meta_cursor)) return;
+    const struct spa_meta_cursor *c = meta->data;
 
     struct __attribute__((packed)) { int32_t x, y; uint8_t visible; } p;
     if (!spa_meta_cursor_is_valid(c)) {
@@ -386,38 +468,7 @@ static void handle_cursor(struct spa_buffer *b)
         return;
     }
 
-    if (c->bitmap_offset >= sizeof *c) {
-        struct spa_meta_bitmap *bm = SPA_PTROFF(c, c->bitmap_offset, void);
-        struct __attribute__((packed)) {
-            uint32_t w, h;
-            int32_t hx, hy;
-        } s = { bm->size.width, bm->size.height, c->hotspot.x, c->hotspot.y };
-        if (bm->size.width == 0 || bm->size.height == 0 ||
-            bm->size.width > CURSOR_MAX || bm->size.height > CURSOR_MAX) {
-            s.w = s.h = 0;
-            emit('S', &s, sizeof s, NULL, 0);
-        } else {
-            const uint8_t *src = SPA_PTROFF(bm, bm->offset, uint8_t);
-            size_t n = (size_t)s.w * s.h * 4;
-            uint8_t *rgba = malloc(n);
-            for (uint32_t y = 0; y < s.h; y++) {
-                const uint8_t *row = src + (size_t)y * bm->stride;
-                uint8_t *dst = rgba + (size_t)y * s.w * 4;
-                if (bm->format == SPA_VIDEO_FORMAT_BGRA) {
-                    for (uint32_t x = 0; x < s.w; x++) {
-                        dst[x * 4 + 0] = row[x * 4 + 2];
-                        dst[x * 4 + 1] = row[x * 4 + 1];
-                        dst[x * 4 + 2] = row[x * 4 + 0];
-                        dst[x * 4 + 3] = row[x * 4 + 3];
-                    }
-                } else {
-                    memcpy(dst, row, (size_t)s.w * 4);
-                }
-            }
-            emit('S', &s, sizeof s, rgba, n);
-            free(rgba);
-        }
-    }
+    handle_bitmap(meta, c);
 
     p.x = c->position.x;
     p.y = c->position.y;
@@ -536,9 +587,7 @@ static void on_process(void *data)
     while ((pb = pw_stream_dequeue_buffer(stream))) {
         struct spa_buffer *b = pb->buffer;
         handle_cursor(b);
-        struct spa_data *d = &b->datas[0];
-        int has_pixels = d->type == SPA_DATA_DmaBuf && d->chunk->size != 0 &&
-                         !(d->chunk->flags & SPA_CHUNK_FLAG_CORRUPTED);
+        int has_pixels = has_video(b);
         struct spa_meta_header *h =
             spa_buffer_find_meta_data(b, SPA_META_Header, sizeof *h);
         if (h && (h->flags & SPA_META_HEADER_FLAG_CORRUPTED)) has_pixels = 0;
@@ -600,6 +649,8 @@ static void on_param_changed(void *data, uint32_t id,
     struct spa_video_info_raw info = { 0 };
     if (spa_format_video_raw_parse(param, &info) < 0)
         die("unparseable stream format");
+    if (info.format != SPA_VIDEO_FORMAT_BGRx)
+        die("expected BGRx stream");
     if ((int)info.size.width != opt.width ||
         (int)info.size.height != opt.height)
         die("stream is %ux%u, expected %dx%d", info.size.width,
@@ -666,9 +717,9 @@ static void on_param_changed(void *data, uint32_t id,
     if (!have_format) {
         init_graph();
         init_encoder();
+        int err = pthread_create(&encoder, NULL, encoder_thread, NULL);
+        if (err) die("cannot start encoder thread: %s", strerror(err));
         have_format = 1;
-        pthread_t t;
-        pthread_create(&t, NULL, encoder_thread, NULL);
     }
 }
 
@@ -704,14 +755,13 @@ static const struct pw_stream_events stream_events = {
 static void start_stream(void)
 {
     loop = pw_thread_loop_new("tdcap", NULL);
-    struct pw_context *ctx =
-        pw_context_new(pw_thread_loop_get_loop(loop), NULL, 0);
+    context = pw_context_new(pw_thread_loop_get_loop(loop), NULL, 0);
     pace_timer = pw_loop_add_timer(pw_thread_loop_get_loop(loop),
                                    on_pace_timer, NULL);
     interval_us = 1000000 / opt.fps;
     pw_thread_loop_lock(loop);
     if (pw_thread_loop_start(loop) < 0) die("cannot start PipeWire loop");
-    struct pw_core *core = pw_context_connect(ctx, NULL, 0);
+    core = pw_context_connect(context, NULL, 0);
     if (!core) die("cannot connect to PipeWire");
 
     stream = pw_stream_new(
@@ -728,6 +778,32 @@ static void start_stream(void)
                           PW_STREAM_FLAG_AUTOCONNECT, params, 1) < 0)
         die("cannot connect stream to node %u", opt.node);
     pw_thread_loop_unlock(loop);
+}
+
+static void stop_stream(void)
+{
+    if (eventfd_write(stop_fd, 1) < 0) die("signal shutdown: %m");
+    pw_thread_loop_stop(loop);
+    if (have_format) {
+        pthread_mutex_lock(&mbox_lock);
+        quitting = 1;
+        pthread_cond_signal(&mbox_cond);
+        pthread_mutex_unlock(&mbox_lock);
+        pthread_join(encoder, NULL);
+    }
+    av_frame_free(&pending);
+    avcodec_free_context(&enc);
+    avfilter_graph_free(&graph);
+    av_buffer_unref(&drm_frames);
+    av_buffer_unref(&drm_dev);
+    spa_hook_remove(&stream_listener);
+    pw_stream_destroy(stream);
+    pw_loop_destroy_source(pw_thread_loop_get_loop(loop), pace_timer);
+    pw_core_disconnect(core);
+    pw_context_destroy(context);
+    pw_thread_loop_destroy(loop);
+    pw_deinit();
+    close(stop_fd);
 }
 
 int main(int argc, char **argv)
@@ -747,7 +823,14 @@ int main(int argc, char **argv)
             if (sscanf(optarg, "%dx%d", &opt.width, &opt.height) != 2)
                 die("bad --size");
             break;
-        case 'f': opt.fps = atoi(optarg); break;
+        case 'f': {
+            char *end;
+            long fps = strtol(optarg, &end, 10);
+            if (end == optarg || *end || fps < 1 || fps > 1000000)
+                die("bad --fps: expected 1..1000000");
+            opt.fps = fps;
+            break;
+        }
         case 'R':
             opt.mon_den = 1;
             if (sscanf(optarg, "%d/%d", &opt.mon_num, &opt.mon_den) < 1 ||
@@ -765,8 +848,17 @@ int main(int argc, char **argv)
     }
     if (!opt.node || !opt.width || !opt.height)
         die("--node and --size are required");
+    if (strcmp(opt.codec, "h264") && strcmp(opt.codec, "hevc"))
+        die("bad --codec: expected h264 or hevc");
+    if (strcmp(opt.rc, "cqp") && strcmp(opt.rc, "vbr") && strcmp(opt.rc, "cbr"))
+        die("bad --rc: expected cqp, vbr or cbr");
 
     signal(SIGPIPE, SIG_IGN);
+    stop_fd = eventfd(0, EFD_CLOEXEC);
+    if (stop_fd < 0) die("create shutdown event: %m");
+    int flags = fcntl(STDOUT_FILENO, F_GETFL);
+    if (flags < 0 || fcntl(STDOUT_FILENO, F_SETFL, flags | O_NONBLOCK) < 0)
+        die("set stdout nonblocking: %m");
     av_log_set_level(AV_LOG_WARNING);
     cur_max_fps = SPA_FRACTION(opt.mon_num, opt.mon_den);
     pw_init(NULL, NULL);
@@ -792,5 +884,6 @@ int main(int argc, char **argv)
         pthread_cond_signal(&mbox_cond);
         pthread_mutex_unlock(&mbox_lock);
     }
-    _exit(0);
+    stop_stream();
+    return 0;
 }
