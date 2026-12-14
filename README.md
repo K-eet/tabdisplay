@@ -27,11 +27,6 @@ resting on the glass is ignored while the pen is near.
 | `tests/test_host.py` | Host tests (no tablet, no compositor needed) |
 | `notes_2026-11-11.md` | Why it is built this way: measurements and mutter quirks |
 
-`daemon_v2.py`, `start.sh`, `tests/test_daemon.py`, the EDID files, `patches/`
-and `evdi-src/` are the previous evdi-based pipeline. Nothing uses them any
-more and the current app does not speak their protocol; they are kept only
-until the new pipeline has had some use.
-
 ## Requirements
 
 GNOME Shell 46 on Wayland, a GPU with VAAPI H.264 encode, PipeWire, Xwayland.
@@ -90,3 +85,10 @@ are defined in `host/tdcap.c`. Daemon and app must be the same version; a
 mismatch is refused at the hello.
 
 The daemon listens on `127.0.0.1` only; the stream is unauthenticated.
+
+## License
+
+Tabdisplay's own code is licensed under the MIT License; see [LICENSE](LICENSE).
+The bundled Gradle wrapper (`android/gradlew`, `android/gradlew.bat`, and
+`android/gradle/wrapper/gradle-wrapper.jar`) retains its Apache-2.0 license
+and existing notices.
