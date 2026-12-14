@@ -129,6 +129,17 @@ static uint64_t now_us(void)
     return (uint64_t)ts.tv_sec * 1000000u + ts.tv_nsec / 1000;
 }
 
+static int wait_for_output(void)
+{
+    struct pollfd fds[] = {
+        { .fd = STDOUT_FILENO, .events = POLLOUT },
+        { .fd = stop_fd, .events = POLLIN },
+    };
+    if (poll(fds, 2, -1) < 0 && errno != EINTR)
+        die("poll stdout: %m");
+    return fds[1].revents == 0;
+}
+
 /* Write one record unless shutdown interrupts a blocked write. */
 static void emit(char type, const void *head, size_t head_len,
                  const void *body, size_t body_len)
@@ -148,13 +159,7 @@ static void emit(char type, const void *head, size_t head_len,
         if (n < 0) {
             if (errno == EINTR) continue;
             if (errno == EAGAIN) {
-                struct pollfd fds[] = {
-                    { .fd = STDOUT_FILENO, .events = POLLOUT },
-                    { .fd = stop_fd, .events = POLLIN },
-                };
-                if (poll(fds, 2, -1) < 0 && errno != EINTR)
-                    die("poll stdout: %m");
-                if (fds[1].revents) output_stopped = 1;
+                output_stopped = !wait_for_output();
                 continue;
             }
             _exit(0);               /* reader went away: normal shutdown */
