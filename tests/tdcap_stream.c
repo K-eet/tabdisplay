@@ -153,12 +153,14 @@ static int queue_fixture_buffer(struct pw_stream *s, struct pw_buffer *b)
     return 0;
 }
 
-static void submit_pixels(struct pw_buffer *b)
+static void submit_pixels(struct pw_buffer *b, int queue)
 {
     pw_thread_loop_lock(loop);
+    slot_us = queue ? now_us() + interval_us : 0;
     dequeue_next = b;
     returned = NULL;
     callbacks->process(NULL);
+    assert(!queue || held == b);
     if (held) on_pace_timer(NULL, 1);
     assert(returned == b);
     pw_thread_loop_unlock(loop);
@@ -188,9 +190,9 @@ static AVCodecContext *open_decoder(void)
 }
 
 static void check_video(AVCodecContext *dec, AVPacket *packet, AVFrame *frame,
-                        int shade, int key)
+                        int shade, int key, uint64_t captured_us, uint64_t cutoff)
 {
-    uint8_t record[5], video[13];
+    uint8_t record[5], video[21];
     uint32_t size;
     read_record_bytes(record, sizeof record);
     assert(record[0] == 'V');
@@ -198,6 +200,11 @@ static void check_video(AVCodecContext *dec, AVPacket *packet, AVFrame *frame,
     assert(size > sizeof video + 4 && size <= WIDTH * HEIGHT * 4);
     read_record_bytes(video, sizeof video);
     assert(video[12] == key);
+    uint64_t ts, origin;
+    memcpy(&ts, video, sizeof ts);
+    memcpy(&origin, video + 13, sizeof origin);
+    assert(origin == captured_us);
+    if (cutoff) assert(origin < cutoff && cutoff < ts);
     assert(av_new_packet(packet, size - sizeof video) == 0);
     read_record_bytes(packet->data, packet->size);
     assert(memcmp(packet->data, "\0\0\0\1", 4) == 0);
@@ -225,7 +232,10 @@ static void *exercise_stream(void *unused)
                                .stride = STRIDE };
     struct spa_data data = { .type = SPA_DATA_MemFd, .data = pixels,
                              .maxsize = sizeof pixels, .chunk = &chunk };
-    struct spa_buffer buffer = { .n_datas = 1, .datas = &data };
+    struct spa_meta_header header = {0};
+    struct spa_meta meta = { .type = SPA_META_Header, .size = sizeof header,
+                             .data = &header };
+    struct spa_buffer buffer = { .n_datas = 1, .datas = &data, .metas = &meta };
     struct pw_buffer pw_buffer = { .buffer = &buffer };
     assert(has_video(&buffer));
     chunk.size = WIDTH * 4;
@@ -235,16 +245,32 @@ static void *exercise_stream(void *unused)
     int shade = 0;
     for (int i = 0; i < FRAME_COUNT; i++) {
         if (i == RESET_AT) {
+            assert(write(command_fd, "refine\n", 7) == 7);
+            check_video(dec, packet, frame, shade, 0, 0, 0);
             avcodec_free_context(&dec);
             dec = open_decoder();
             assert(write(command_fd, "idr\n", 4) == 4);
-            check_video(dec, packet, frame, shade, 1);
+            check_video(dec, packet, frame, shade, 1, 0, 0);
         }
         shade = 32 + i * 32;
         for (int y = 0; y < HEIGHT; y++)
             memset(pixels + OFFSET + y * STRIDE, shade, WIDTH * 4);
-        submit_pixels(&pw_buffer);
-        check_video(dec, packet, frame, shade, i == 0);
+        uint64_t produced = now_us(), cutoff = 0;
+        header.pts = produced * SPA_NSEC_PER_USEC;
+        buffer.n_metas = i == 3 ? 0 : 1;
+        if (i == 4) header.pts = SPA_TIME_INVALID;
+        if (i == 5) header.pts += SPA_NSEC_PER_SEC;
+        if (i == 1 || i == 2) {
+            cutoff = produced + 1;
+            while (now_us() <= cutoff) {}
+        }
+        submit_pixels(&pw_buffer, i == 1);
+        if (i == 0) {
+            uint8_t encoder_record[11];
+            read_record_bytes(encoder_record, sizeof encoder_record);
+            assert(memcmp(encoder_record, "E\6\0\0\0" "2:x264", sizeof encoder_record) == 0);
+        }
+        check_video(dec, packet, frame, shade, i == 0, i < 3 ? produced : 0, cutoff);
     }
 
     av_frame_free(&frame);
@@ -290,8 +316,8 @@ int main(int argc, char **argv)
         command_fd = commands[1];
         records_fd = records[0];
         char *args[] = {argv[0], "--node", "1", "--size", "128x96",
-                        "--device", argv[2], NULL};
-        assert(tdcap_main(7, args) == 0);
+                        "--device", argv[2], "--pipe-version", "2", NULL};
+        assert(tdcap_main(9, args) == 0);
         assert(pthread_join(controller, NULL) == 0);
         assert(close(records_fd) == 0);
     } else {
@@ -299,8 +325,8 @@ int main(int argc, char **argv)
         negotiated = strcmp(argv[1], "negotiated") == 0;
         if (!strncmp(argv[1], "option-", 7)) option_fault = argv[1];
         char *args[] = {argv[0], "--node", "1", "--size", "1280x800",
-                        "--encoder", "x264", NULL};
-        assert(tdcap_main(7, args) == 0);
+                        "--encoder", "x264", "--pipe-version", "2", NULL};
+        assert(tdcap_main(9, args) == 0);
         assert(!option_fault);
         assert(released == negotiated);
     }

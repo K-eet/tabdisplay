@@ -1,7 +1,8 @@
 /*
  * tdcap — PipeWire screencast node -> H.264/HEVC.
  *
- *   tdcap --node N --size WxH [--fps 60] [--refresh 60] [--codec h264|hevc]
+ *   tdcap --pipe-version 2 --node N --size WxH [--fps 60] [--refresh 60]
+ *         [--codec h264|hevc]
  *         [--rc cqp|vbr|cbr] [--qp 24] [--bitrate kbit] [--maxrate kbit]
  *         [--encoder auto|vaapi|x264] [--device /dev/dri/renderD128]
  *
@@ -10,8 +11,10 @@
  *
  * stdout: a sequence of records, all integers little-endian:
  *     u8 type, u32 payload length, payload
- *   'V' video   u64 capture time (CLOCK_MONOTONIC us), u32 us spent between
- *               capture and packet out, u8 flags (1 = keyframe),
+ *   'E' encoder  ASCII "2:vaapi" or "2:x264", once before media records
+ *   'V' video   u64 frame timestamp (CLOCK_MONOTONIC us), u32 us spent between
+ *               timestamp and packet out, u8 flags (1 = keyframe),
+ *               u64 producer time in monotonic us (0 if unknown or re-encoded),
  *               then one Annex B access unit
  *   'P' cursor  i32 x, i32 y, u8 visible   (stream pixels, hotspot applied
  *               by the receiver)
@@ -63,6 +66,7 @@
 #include <spa/param/video/type-info.h>
 
 #define CURSOR_MAX 384
+#define PIPE_VERSION "2"
 #define CURSOR_META_SIZE(w, h) \
     (sizeof(struct spa_meta_cursor) + sizeof(struct spa_meta_bitmap) + (w) * (h) * 4)
 
@@ -98,11 +102,13 @@ static AVCodecContext *enc;
 static pthread_mutex_t mbox_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t mbox_cond = PTHREAD_COND_INITIALIZER;
 static AVFrame *pending;
+static uint64_t pending_capture_us;
 static int want_idr = 1, want_refine, quitting;
 static uint64_t n_captured, n_dropped;
 
 static pthread_mutex_t out_lock = PTHREAD_MUTEX_INITIALIZER;
 static int output_stopped;
+static const char *pending_backend;
 
 static void die(const char *fmt, ...)
 {
@@ -148,14 +154,23 @@ static void emit(char type, const void *head, size_t head_len,
     uint32_t len = head_len + body_len;
     pre[0] = type;
     memcpy(pre + 1, &len, 4);
-    struct iovec iov[3] = {
+    pthread_mutex_lock(&out_lock);
+    uint8_t backend[12] = { 'E' };
+    uint32_t backend_len = pending_backend ? strlen(pending_backend) : 0;
+    if (backend_len) {
+        memcpy(backend + 1, &backend_len, 4);
+        memcpy(backend + 5, pending_backend, backend_len);
+        pending_backend = NULL;
+    }
+    struct iovec iov[] = {
+        { backend, backend_len ? backend_len + 5 : 0 },
         { pre, 5 }, { (void *)head, head_len }, { (void *)body, body_len },
     };
-    pthread_mutex_lock(&out_lock);
+    const int count = sizeof iov / sizeof *iov;
     int idx = 0;
-    while (!output_stopped && idx < 3) {
+    while (!output_stopped && idx < count) {
         if (iov[idx].iov_len == 0) { idx++; continue; }
-        ssize_t n = writev(STDOUT_FILENO, iov + idx, 3 - idx);
+        ssize_t n = writev(STDOUT_FILENO, iov + idx, count - idx);
         if (n < 0) {
             if (errno == EINTR) continue;
             if (errno == EAGAIN) {
@@ -164,7 +179,7 @@ static void emit(char type, const void *head, size_t head_len,
             }
             _exit(0);               /* reader went away: normal shutdown */
         }
-        while (n > 0 && idx < 3) {
+        while (n > 0 && idx < count) {
             if ((size_t)n >= iov[idx].iov_len) {
                 n -= iov[idx].iov_len;
                 iov[idx].iov_len = 0;
@@ -447,6 +462,9 @@ static void *encoder_thread(void *arg)
     AVFrame *last = NULL;
     AVPacket *pkt = av_packet_alloc();
     int64_t last_pts = 0;
+    /* An encoder can return a packet from an earlier submission. */
+    struct { int64_t pts; uint64_t captured_us; } origins[16] = {0};
+    unsigned next_origin = 0;
 
     for (;;) {
         pthread_mutex_lock(&mbox_lock);
@@ -457,6 +475,7 @@ static void *encoder_thread(void *arg)
             break;
         }
         AVFrame *f = pending;
+        uint64_t captured_us = f ? pending_capture_us : 0;
         pending = NULL;
         if (!f) {
             f = av_frame_clone(last);
@@ -470,6 +489,9 @@ static void *encoder_thread(void *arg)
         if (f->pts <= last_pts) f->pts = last_pts + 1;
         last_pts = f->pts;
         f->pict_type = idr ? AV_PICTURE_TYPE_I : AV_PICTURE_TYPE_NONE;
+        origins[next_origin].pts = f->pts;
+        origins[next_origin].captured_us = captured_us;
+        next_origin = (next_origin + 1) % (sizeof origins / sizeof *origins);
 
         int err = avcodec_send_frame(enc, f);
         if (err < 0) avdie("encode", err);
@@ -478,11 +500,18 @@ static void *encoder_thread(void *arg)
                 uint64_t ts;
                 uint32_t spent;
                 uint8_t flags;
+                uint64_t captured_us;
             } h = {
                 .ts = pkt->pts,
                 .spent = (uint32_t)(now_us() - (uint64_t)pkt->pts),
                 .flags = (pkt->flags & AV_PKT_FLAG_KEY) ? 1 : 0,
             };
+            for (size_t i = 0; i < sizeof origins / sizeof *origins; i++) {
+                if (origins[i].pts == pkt->pts) {
+                    h.captured_us = origins[i].captured_us;
+                    break;
+                }
+            }
             emit('V', &h, sizeof h, pkt->data, pkt->size);
             av_packet_unref(pkt);
         }
@@ -608,6 +637,7 @@ static int unthrottle_sent;
 static struct spa_source *pace_timer;
 static struct pw_buffer *held;      /* newest frame waiting for its slot */
 static uint64_t held_at;
+static uint64_t held_capture_us;
 static uint64_t slot_us;            /* start of the current interval */
 static uint64_t interval_us;
 
@@ -660,7 +690,8 @@ static const struct spa_pod *build_format(struct spa_pod_builder *b,
 }
 
 /* Convert one buffer, hand it to the encoder and give it back. */
-static void accept(struct pw_buffer *pb, uint64_t now, uint64_t arrived)
+static void accept(struct pw_buffer *pb, uint64_t now, uint64_t arrived,
+                   uint64_t captured_us)
 {
     /* Stay on the grid while frames keep coming; restart it after a gap. */
     if (now < slot_us + 2 * interval_us)
@@ -677,6 +708,7 @@ static void accept(struct pw_buffer *pb, uint64_t now, uint64_t arrived)
         n_dropped++;
     }
     pending = f;
+    pending_capture_us = captured_us;
     pthread_cond_signal(&mbox_cond);
     pthread_mutex_unlock(&mbox_lock);
     pw_stream_queue_buffer(stream, pb);
@@ -686,6 +718,7 @@ static void on_process(void *data)
 {
     (void)data;
     struct pw_buffer *newest = NULL, *pb;
+    int64_t pts = SPA_TIME_INVALID;
 
     while ((pb = pw_stream_dequeue_buffer(stream))) {
         struct spa_buffer *b = pb->buffer;
@@ -697,6 +730,7 @@ static void on_process(void *data)
         if (has_pixels) {
             if (newest) pw_stream_queue_buffer(stream, newest);
             newest = pb;
+            pts = h ? h->pts : SPA_TIME_INVALID;
         } else {
             pw_stream_queue_buffer(stream, pb);
         }
@@ -710,14 +744,19 @@ static void on_process(void *data)
     if (held) pw_stream_queue_buffer(stream, held);
     held = NULL;
     uint64_t now = now_us();
+    /* Only Mutter is verified to supply CLOCK_MONOTONIC producer timestamps.
+     * A local arrival time cannot establish when an unstamped buffer was made. */
+    uint64_t captured_us = pts > 0 ? (uint64_t)pts / SPA_NSEC_PER_USEC : 0;
+    if (captured_us > now) captured_us = 0;
     if (now + 500 >= slot_us + interval_us) {
-        accept(newest, now, now);
+        accept(newest, now, now, captured_us);
     } else {
         /* Too soon after the last one: keep it until the slot opens,
          * unless something newer replaces it first. Nothing is lost when
          * the screen stops changing; the last frame still goes out. */
         held = newest;
         held_at = now;
+        held_capture_us = captured_us;
         struct timespec ts;
         uint64_t wait = slot_us + interval_us - now;
         ts.tv_sec = wait / 1000000;
@@ -734,7 +773,7 @@ static void on_pace_timer(void *data, uint64_t expirations)
     if (!held) return;
     struct pw_buffer *b = held;
     held = NULL;
-    accept(b, now_us(), held_at);
+    accept(b, now_us(), held_at, held_capture_us);
 }
 
 static void on_remove_buffer(void *data, struct pw_buffer *b)
@@ -918,9 +957,10 @@ int main(int argc, char **argv)
         { "rc", 1, 0, 'r' },     { "qp", 1, 0, 'q' },
         { "bitrate", 1, 0, 'b' }, { "maxrate", 1, 0, 'm' },
         { "device", 1, 0, 'd' }, { "refresh", 1, 0, 'R' },
-        { "encoder", 1, 0, 'e' }, { 0 },
+        { "encoder", 1, 0, 'e' }, { "pipe-version", 1, 0, 'p' }, { 0 },
     };
     int c;
+    const char *pipe_version = NULL;
     while ((c = getopt_long(argc, argv, "", longopts, NULL)) != -1) {
         switch (c) {
         case 'n': opt.node = strtoul(optarg, NULL, 10); break;
@@ -949,9 +989,13 @@ int main(int argc, char **argv)
         case 'm': opt.maxrate_k = atoi(optarg); break;
         case 'd': opt.device = optarg; break;
         case 'e': opt.encoder = optarg; break;
+        case 'p': pipe_version = optarg; break;
         default: die("bad arguments");
         }
     }
+    if (!pipe_version || strcmp(pipe_version, PIPE_VERSION))
+        die("incompatible capture pipe: expected --pipe-version " PIPE_VERSION
+            "; update tabdisplayd and tdcap together");
     if (!opt.node || opt.width <= 0 || opt.height <= 0)
         die("--node and --size are required");
     if (strcmp(opt.codec, "h264") && strcmp(opt.codec, "hevc"))
@@ -972,6 +1016,7 @@ int main(int argc, char **argv)
         die("set stdout nonblocking: %m");
     av_log_set_level(AV_LOG_WARNING);
     select_encoder();
+    pending_backend = software ? PIPE_VERSION ":x264" : PIPE_VERSION ":vaapi";
     cur_max_fps = SPA_FRACTION(opt.mon_num, opt.mon_den);
     pw_init(NULL, NULL);
     start_stream();

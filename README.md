@@ -47,6 +47,14 @@ Android app: JDK 17 and Android SDK Platform 34 and Build-Tools 34.0.0.
 Set `JAVA_HOME` to the JDK and `ANDROID_HOME` to the SDK.
 Tablet: USB debugging on, this computer authorised.
 
+### Preflight check
+
+Before installing, report `PASS`, `WARN`, or `FAIL` for the desktop/compositor, PipeWire, VAAPI/software encoder, `adb`, and required packages. Add `--json` for machine-readable output.
+
+```sh
+/usr/bin/python3 host/preflight.py
+```
+
 ## Install
 
 With the tablet plugged in:
@@ -84,8 +92,9 @@ The layout is saved to `~/.config/tabdisplay/layout.json` by default;
 `XDG_CONFIG_HOME` changes the config directory and `--layout-file` overrides
 the path.
 
-Every 5 s the daemon logs frame rate, bitrate and latency from PipeWire
-arrival to host receipt of the tablet's decoder-release acknowledgement.
+Every 5 s the daemon logs frame rate, bitrate and latency from the helper's
+frame timestamp (dequeue or replay) to host receipt of the tablet's
+decoder-release acknowledgement.
 This includes the acknowledgement's return trip, not panel scan-out.
 
 ### Encoder selection
@@ -95,7 +104,9 @@ The daemon and capture helper accept `--encoder auto|vaapi|x264`. The default,
 startup. If that fails for H.264, it uses shared-memory capture and software
 encoding instead. The helper logs the choice and any fallback to stderr.
 `--encoder vaapi` requires hardware; `--encoder x264` skips the hardware probe.
-An explicit `--codec hevc` never falls back to H.264.
+`--codec hevc` prefers HEVC during negotiation; the daemon can select H.264 if
+the tablet only advertises H.264. If HEVC is negotiated, the capture helper
+requires VAAPI; it does not fall back to x264 for an HEVC stream.
 
 x264 uses `ultrafast`, `zerolatency` and no B-frames, and needs even video
 dimensions for YUV420P. As with VAAPI, the
@@ -103,6 +114,52 @@ daemon can request an IDR when a tablet connects. The choice is made before
 PipeWire negotiates buffers; it does not switch encoders after streaming starts.
 
 ## Test
+
+### Guided hardware verification
+
+Walk through 20 hardware checks and write a JSON report with machine facts,
+results, and paths to daemon logs and `adb` screenshots. Checks 18–20 cover
+Mutter shared-memory capture with x264, forced x264 playback on the tablet,
+and HEVC-only peer refusal. Check 20 uses forced x264, injects a synthetic
+HEVC-only peer, and checks that the original tablet still acknowledges decoded
+frames after the refusal. Check 14 checks the negotiated codec, fresh decoder
+ACKs, and whether Android logged a decoder started with low-latency tuning.
+
+```sh
+/usr/bin/python3 bench/hwcheck.py
+```
+
+**Before running:** Connect and authorize the tablet over USB. This run stops
+`tabdisplay.service`, replaces the installed APK, and temporarily changes
+tablet display settings. Check 11 builds the host and APK and installs the APK
+before any other check, even with `--only` or `--from`. Without an authorized
+USB tablet, only the host build and host-side checks run. The script attempts to
+restore the user service if it was running and records restoration errors.
+
+Use `--list` to see the numbered checks. Use `--resume <report.json> --only N`
+to retry a failed or skipped check on the same hardware and Git commit without
+losing earlier attempts. Both runs must have no tracked Git modifications;
+untracked reports and artifacts do not prevent resuming. A failed requested
+check exits with status 1.
+Resume checks that saved passes and their evidence files are intact and match
+the recorded run, guarding against stale, partial, corrupted, or mismatched
+reports. It does not authenticate a deliberately forged report. If the same
+tablet's model, Android release, or API level changes, tablet checks must
+pass again. A change in a probed host capability makes only dependent checks
+pending. Earlier attempts remain in the report. Resume does not fingerprint
+tablet geometry, codec support, ABI, or an APK's installed version.
+
+The motion check measures VAAPI and x264 separately: FPS, ACKs per second,
+CPU use for `tdcap` and `tabdisplayd` (100% = one CPU core; validation checks
+for finite, non-negative values, not a host-capacity ceiling), and
+`dequeue_to_decoder_release_ack_ms`, from the helper's frame timestamp
+(dequeue or replay) to the host receiving the decoder-release ACK. This is
+not producer capture or panel scan-out latency. The summary takes the highest
+p50, p95, and maximum across the observed windows.
+The documented 60 fps and latency baseline applies only to VAAPI; that trial
+also requires at least 59 decoder-release ACKs per second in every complete
+window, allowing for frames in flight at the window boundaries. Tablet
+measurements and synthetic fake-client ACKs are stored separately.
 
 ### Build and unit tests
 
@@ -154,10 +211,13 @@ then touch and draw on the tablet.
 ## Wire protocol (v5)
 
 Both directions: `[u8 type][u32 LE length][payload]`. The message catalogue is
-in the docstring of `host/tabdisplayd.py`; video, pointer and sprite records
-are defined in `host/tdcap.c`. Payloads are limited to 8 MiB in either
-direction. Daemon and app must be the same version; a mismatch is refused
-at the hello.
+in the docstring of `host/tabdisplayd.py`; cursor record layouts and the
+internal capture pipe are defined in `host/tdcap.c`. Wire payloads are limited
+to 8 MiB in either direction. Daemon and app must be the same version; a
+mismatch is refused at the hello.
+
+Build and install `tdcap` and `tabdisplayd.py` together. Their internal pipe
+version is checked separately from the tablet wire version.
 
 For a wire change, bump `VERSION` in `host/tabdisplayd.py` and `Wire.java`,
 rebuild the daemon and app together, then reinstall the APK.

@@ -66,10 +66,20 @@ def main():
             if want and want in desc.lower():
                 win.fullscreen_on_monitor(m)
                 win.present()
+
+                def confirm_target():
+                    surface = win.get_surface()
+                    if not (win.is_fullscreen() and surface and m.is_valid()
+                            and surface.get_display().get_monitor_at_surface(surface) == m):
+                        return GLib.SOURCE_CONTINUE
+                    print(f"inputwatch: attached to {desc}", flush=True)
+                    return GLib.SOURCE_REMOVE
+
+                GLib.timeout_add(50, confirm_target)
                 if secs:
                     GLib.timeout_add(int(secs * 1000), app.quit)
                 return
-        print("no monitor matched", repr(want), file=sys.stderr)
+        print("no monitor matched", repr(want), file=sys.stderr, flush=True)
         app.quit()
 
     app.connect("activate", activate)
