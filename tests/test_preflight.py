@@ -150,6 +150,26 @@ class PreflightTests(unittest.TestCase):
         self.probe.sockets.add(Path("/run/user/1000/pipewire-0"))
         self.assert_status(pf.check_pipewire, pf.Status.WARN, "socket")
 
+    def test_hardware_pipewire_capabilities_distinguish_reachability_from_active_service(self):
+        self.probe.environment["XDG_RUNTIME_DIR"] = "/run/user/1000"
+        self.probe.tools.add("systemctl")
+        self.probe.commands["systemctl", "--user", "is-active", "pipewire"] = (0, "active")
+        socket = Path("/run/user/1000/pipewire-0")
+        for has_cli, reachable, responds, expected in (
+            (False, True, False, (True, False)),
+            (False, False, False, (False, False)),
+            (True, True, False, (False, False)),
+            (True, True, True, (True, True)),
+        ):
+            with self.subTest(has_cli=has_cli, reachable=reachable, responds=responds):
+                self.probe.tools = {"systemctl", "pw-cli"} if has_cli else {"systemctl"}
+                self.probe.sockets = {socket} if reachable else set()
+                self.probe.commands["pw-cli", "info", "0"] = (0 if responds else 1, "")
+                with redirect_stdout(output := StringIO()):
+                    pf.main(["--hardware-json"], self.probe)
+                caps = json.loads(output.getvalue())["capabilities"]
+                self.assertEqual((caps["pipewire"], caps["pipewire_cli"]), expected)
+
     def test_secondary_vaapi_encoders_warn_when_default_is_unavailable(self):
         first, second = "/dev/dri/renderD128", "/dev/dri/renderD129"
         self.probe.nodes = [first, second]

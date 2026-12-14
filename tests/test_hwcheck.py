@@ -537,9 +537,9 @@ class ReportTest(unittest.TestCase):
         all_checks = set(range(1, 21))
         expected = {
             "desktop_wayland": all_checks, "pipewire": all_checks, "python_gi": all_checks,
-            "xwayland": {4}, "gtk4": {1, 8, 17}, "uinput": {8},
+            "xwayland": {4}, "gtk4": {1, 8, 17}, "uinput": {8}, "pipewire_cli": {2},
             "host_build": {11}, "android_build": {11}, "vaapi_h264": set(range(1, 18)),
-            "vaapi_hevc": {3, 14}, "x264": all_checks - {3},
+            "vaapi_hevc": set(range(3, 15)) | {16, 17}, "x264": all_checks - {3},
         }
 
         def retry(ctx):

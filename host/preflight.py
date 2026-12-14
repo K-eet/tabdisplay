@@ -178,7 +178,8 @@ def check_pipewire(probe: SystemProbe) -> CheckResult:
     service_detail = f"User service state: {state if state in known_states else 'unverified'}."
     has_client = probe.which("pw-cli")
     if has_client and probe.run_cmd("pw-cli", "info", "0").returncode == 0:
-        return CheckResult(name, Status.PASS, f"PipeWire responded to pw-cli. {service_detail}")
+        return CheckResult(name, Status.PASS, f"PipeWire responded to pw-cli. {service_detail}",
+                           capabilities={"pipewire": True, "pipewire_cli": True})
     detail = "pw-cli could not reach the PipeWire session." if has_client else "pw-cli not found; protocol unverified."
     runtime = probe.env("XDG_RUNTIME_DIR")
     reachable_socket = not has_client and runtime and probe.socket_reachable(Path(runtime) / "pipewire-0")
@@ -186,7 +187,8 @@ def check_pipewire(probe: SystemProbe) -> CheckResult:
         detail += " The session socket is reachable."
     status = Status.WARN if state == "active" or reachable_socket else Status.FAIL
     return CheckResult(name, status, f"{detail} {service_detail}",
-                       "Run pw-cli info 0 in the desktop session to verify the connection.")
+                       "Run pw-cli info 0 in the desktop session to verify the connection.",
+                       {"pipewire": bool(reachable_socket), "pipewire_cli": False})
 
 
 def vaapi_codecs(output: str) -> list[str]:
@@ -378,7 +380,6 @@ def print_report(results: list[CheckResult]) -> None:
 
 CAPABILITY_CHECKS = {
     "desktop_wayland": ("Desktop / compositor",),
-    "pipewire": ("PipeWire",),
     "python_gi": ("Python GI",),
     "xwayland": ("Xwayland", "X11 runtime libraries"),
     "gtk4": ("GTK 4 (optional)",),
@@ -386,15 +387,17 @@ CAPABILITY_CHECKS = {
     "host_build": ("Host build tools", "Host build libraries"),
     "android_build": ("JDK 17 (optional)", "Android SDK (optional)"),
 }
-CAPABILITY_KEYS = (*CAPABILITY_CHECKS, "vaapi_h264", "vaapi_hevc", "x264")
+CAPABILITY_KEYS = (*CAPABILITY_CHECKS, "pipewire", "pipewire_cli", "vaapi_h264", "vaapi_hevc", "x264")
 
 
 def hardware_capabilities(results):
     statuses = {result.name: result.status for result in results}
     capabilities = {key: all(statuses.get(name) == Status.PASS for name in names)
                     for key, names in CAPABILITY_CHECKS.items()}
-    encoder = next(result.capabilities for result in results if result.name == "Video encoder")
-    return {**capabilities, **encoder}
+    for result in results:
+        if result.capabilities:
+            capabilities.update(result.capabilities)
+    return capabilities
 
 
 def main(argv: list[str] | None = None, probe: SystemProbe | None = None) -> int:
