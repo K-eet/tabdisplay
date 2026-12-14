@@ -14,7 +14,7 @@ from unittest.mock import Mock, call, patch
 from bench import hwcheck as hw
 
 
-STAT = ("60.0 fps, 8.3 Mbit/s | capture->on-screen ms: p50 39.6 p95 56.9 max 62.1"
+STAT = ("60.0 fps, 8.3 Mbit/s | dequeue->ack ms: p50 39.6 p95 56.9 max 62.1"
         " | encode 11.2, relay 0.1, tablet 15.6, link rtt 2.9")
 
 
@@ -341,13 +341,79 @@ class ReportTest(unittest.TestCase):
             original = path.read_bytes()
             self.assertIs(json.loads(original)["machine_facts"]["git_dirty"], False)
             for command, changed, error in ((git_head, b"revision-two", "different git commit"),
-                                             (git_status, b" M host/tdcap.c", "different git dirty state")):
+                                             (git_status, b" M host/tdcap.c", "tracked Git modifications")):
                 with self.subTest(command=command):
                     runner, printed = FakeRunner({command: (0, changed)}), []
                     self.assertEqual(hw.main(["--resume", str(path)], runner, say=printed.append), 1)
                     self.assertIn(error, printed[-1])
                     self.assertEqual(path.read_bytes(), original)
             spec.run.assert_called_once()
+
+    def test_resume_rejects_saved_dirty_build_regardless_of_current_dirty_state(self):
+        git_status = ("git", "status", "--porcelain", "--untracked-files=no")
+        spec = hw.CheckSpec(1, "probe", "test", "probe", Mock(return_value="passed"))
+        with TemporaryDirectory() as root, patch.object(hw, "CHECKS", (spec,)):
+            path = Path(root) / "report.json"
+            saved = FakeRunner({git_status: (0, b" M host/tdcap.c")})
+            self.assertEqual(hw.main(["--output", str(path), "--artifacts-dir", root],
+                                     saved, say=lambda _: None), 0)
+            original = path.read_bytes()
+            self.assertIs(json.loads(original)["machine_facts"]["git_dirty"], True)
+            for status in (b"", b" M host/tabdisplayd.py"):
+                with self.subTest(status=status):
+                    current, printed = FakeRunner({git_status: (0, status)}), []
+                    self.assertEqual(hw.main(["--resume", str(path)], current, say=printed.append), 1)
+                    self.assertIn("tracked Git modifications", printed[-1])
+                    self.assertEqual(path.read_bytes(), original)
+            spec.run.assert_called_once()
+
+    def test_resume_reports_incompatible_saved_stats_schema(self):
+        with TemporaryDirectory() as root:
+            path = Path(root) / "report.json"
+            sample, = hw.parse_stats(STAT)
+            hw.RunReport(hw.machine_facts(FakeRunner(), "tablet"), root, [
+                hw.CheckOutcome(17, "motion-benchmark", "pass", tablet_stats=[sample])
+            ]).save(path)
+            current = path.read_bytes()
+            for legacy_key in ("capture_to_decoder_release_ack_ms", None):
+                with self.subTest(legacy_key=legacy_key):
+                    data = json.loads(current)
+                    stats = data["outcomes"][0]["tablet_stats"][0]
+                    previous = stats.pop(hw.ACK_LATENCY)
+                    if legacy_key:
+                        stats[legacy_key] = previous
+                    path.write_text(json.dumps(data))
+                    original = path.read_bytes()
+                    printed, runner = [], FakeRunner()
+                    self.assertEqual(hw.main(["--resume", str(path)], runner, say=printed.append), 1)
+                    self.assertIn("Incompatible report schema; start a new report.", printed[-1])
+                    self.assertEqual(runner.commands, [])
+                    self.assertEqual(path.read_bytes(), original)
+
+    def test_host_only_warns_before_stopping_user_service(self):
+        service = ("systemctl", "--user")
+        name = "tabdisplay.service"
+        stop, start = (*service, "stop", name), (*service, "start", name)
+        printed = []
+
+        class LoggingRunner(FakeRunner):
+            def command(self, *args, **kwargs):
+                if args == stop:
+                    self_outer.assertTrue(any("Warning:" in line and "stops tabdisplay.service" in line
+                                              and "restart" in line for line in printed), printed)
+                return super().command(*args, **kwargs)
+
+        self_outer = self
+        runner = LoggingRunner({("adb", "devices", "-l"): (0, b"192.0.2.5:5555 device"),
+                                (*service, "is-active", name): (0, b"active"),
+                                stop: (0, b""), start: (0, b"")})
+        spec = hw.CheckSpec(1, "probe", "test", "host", Mock(return_value="passed"))
+        with TemporaryDirectory() as root, patch.object(hw, "CHECKS", (spec,)):
+            self.assertEqual(hw.main(["--output", str(Path(root) / "report.json"), "--artifacts-dir", root,
+                                      "--serial", "192.0.2.5:5555"], runner, say=printed.append), 0)
+        spec.run.assert_called_once()
+        self.assertIn(stop, runner.commands)
+        self.assertIn(start, runner.commands)
 
     def test_no_tablet_commands_for_network_emulator_or_invalid_explicit_serial(self):
         for listing, explicit in ((b"192.0.2.5:5555 device transport_id:1", []),
@@ -647,7 +713,7 @@ class HardwareHelpersTest(unittest.TestCase):
         ctx.daemon.assert_called_once_with("shm-x264", "--encoder", "x264")
         self.assertEqual([item.args[1] for item in ctx.wait.call_args_list[:3]], [
             "tdcap: using x264 encoder", "tdcap: format .*", r"tdcap: captured [1-9]\d* dropped "])
-        self.assertIn("capture->on-screen", ctx.wait.call_args.args[1])
+        self.assertIn("dequeue->ack", ctx.wait.call_args.args[1])
         with patch.object(hw, "wait_connected_stream", return_value="4"), patch.object(hw, "verify_stream") as verify:
             self.assertEqual(hw.check_forced_x264(ctx), ("pass", ""))
         ctx.daemon.assert_called_with("forced-x264", "--encoder", "x264", trace="continuity")

@@ -53,7 +53,7 @@ VAAPI_MAX_P50_MS = 41.0
 VAAPI_MAX_P95_MS = 57.0
 NUMBER = r"(\d+\.\d)"
 STATS = re.compile((
-    r"(?<![\d.-]){n} fps, {n} Mbit/s \| capture->on-screen ms: "
+    r"(?<![\d.-]){n} fps, {n} Mbit/s \| dequeue->ack ms: "
     r"p50 {n} p95 {n} max {n} \| encode {n}, relay {n}, tablet {n}, link rtt {n}(?=\s|$)"
 ).format(n=NUMBER))
 
@@ -88,7 +88,10 @@ class StatsSample:
     @classmethod
     def from_dict(cls, data):
         data = dict(data)
-        latency = data.pop(ACK_LATENCY if data["peer_type"] == "tablet" else "synthetic_ack_ms")
+        try:
+            latency = data.pop(ACK_LATENCY if data["peer_type"] == "tablet" else "synthetic_ack_ms")
+        except KeyError as exc:
+            raise ValueError("Incompatible report schema; start a new report.") from exc
         return cls(**data, **{key + "_ms": value for key, value in latency.items()})
 
 
@@ -339,8 +342,8 @@ def validate_resume(saved, current):
         raise ValueError("Cannot resume on a different git commit; start a new report.")
     if type(saved.get("git_dirty")) is not bool or type(current.get("git_dirty")) is not bool:
         raise ValueError("Cannot verify the revision for resume: missing git dirty state.")
-    if saved["git_dirty"] != current["git_dirty"]:
-        raise ValueError("Cannot resume with a different git dirty state; start a new report.")
+    if saved["git_dirty"] or current["git_dirty"]:
+        raise ValueError("Cannot resume with tracked Git modifications in either run; start a new report.")
     if not previous["tablet_serial"]:
         saved["tablet"] = current["tablet"]
 
@@ -557,8 +560,8 @@ class HeldVideoPipe:
 
 def trace_capture_shutdown(td, arm=None):
     class ShutdownCapture(td.Capture):
-        def __init__(self, *args):
-            super().__init__(*args)
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
             self.release = threading.Event()
 
         def _pump(self):
@@ -566,18 +569,18 @@ def trace_capture_shutdown(td, arm=None):
                 self.proc.stdout = HeldVideoPipe(self.proc.stdout, self.release, arm, td.log)
             super()._pump()
 
-        def stop(self):
+        def stop(self, *, kill=False):
             proc = self.proc
             if proc is not None:
-                kill = proc.kill
+                kill_proc = proc.kill
 
                 def log_kill():
                     td.log.error("hwcheck: tdcap kill fallback")
-                    kill()
+                    kill_proc()
 
                 proc.kill = log_kill
             try:
-                super().stop()
+                super().stop(kill=kill)
             finally:
                 self.release.set()
             if proc is not None:
@@ -706,7 +709,7 @@ def trace_daemon(mode, directory):
 
 
 def wait_stream(ctx, log, offset=0):
-    return ctx.wait(log, r"capture->on-screen ms: p50 (?!0\.0 )\d+\.\d", offset, timeout=25)
+    return ctx.wait(log, r"dequeue->ack ms: p50 (?!0\.0 )\d+\.\d", offset, timeout=25)
 
 
 def wait_connected_stream(ctx, log, offset=0, previous=None):
@@ -1541,6 +1544,7 @@ def main(argv=None, runner=None, ask=input, say=print):
                 "and temporarily changes tablet display settings.")
         else:
             say("No selected authorized USB tablet; only host-side work can run.")
+            say("Warning: this run stops tabdisplay.service if active and attempts to restart it on exit.")
 
         def restore_error(message):
             say(message)

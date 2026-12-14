@@ -136,9 +136,10 @@ USB tablet, only the host build and host-side checks run. The script attempts to
 restore the user service if it was running and records restoration errors.
 
 Use `--list` to see the numbered checks. Use `--resume <report.json> --only N`
-to retry a failed or skipped check on the same hardware, Git commit, and
-tracked-file dirty state without losing earlier attempts. Start a new report
-if you edit a dirty tree between runs. A failed requested check exits with status 1.
+to retry a failed or skipped check on the same hardware and Git commit without
+losing earlier attempts. Both runs must have no tracked Git modifications;
+untracked reports and artifacts do not prevent resuming. A failed requested
+check exits with status 1.
 
 The motion check measures VAAPI and x264 separately: FPS, ACKs per second,
 CPU use for `tdcap` and `tabdisplayd` (100% = one CPU core), and

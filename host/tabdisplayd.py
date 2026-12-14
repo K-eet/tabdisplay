@@ -11,7 +11,7 @@ The daemon owns three things:
   * the virtual monitor: created when the app says hello (with the size the
     tablet reports), removed when the tablet goes away;
   * the stream: forwards tdcap's records to the app and reads its
-    acknowledgements, which give a live capture-to-screen latency figure
+    acknowledgements, which give a live dequeue-to-ACK latency figure
     and bound how many frames may be in flight.
 
 Wire protocol, both directions: [u8 type][u32 LE length][payload].
@@ -495,12 +495,8 @@ class Capture:
         with self._cmd_lock:
             if self._pending_idr is not ticket:
                 return
-            if self._write_command("idr"):
+            if time.monotonic() >= deadline or self._write_command("idr"):
                 self._pending_idr = None
-            elif time.monotonic() >= deadline:
-                self._pending_idr = None
-                log.error("tdcap did not accept a keyframe request; killing it")
-                self.proc.kill()
             else:
                 self._schedule_idr(ticket, deadline)
 
@@ -508,7 +504,7 @@ class Capture:
         with self._cmd_lock:
             self._pending_idr = None
 
-    def stop(self):
+    def stop(self, *, kill=False):
         with self._cmd_lock:
             self.stopped = True
             self._pending_idr = None
@@ -518,7 +514,7 @@ class Capture:
             except OSError:
                 pass
             try:
-                self._reap_helper()
+                self._reap_helper(kill=kill)
             except Exception:
                 log.exception("could not reap tdcap during shutdown")
         if self.session is not None:
@@ -568,7 +564,7 @@ class Stats:
         def pct(v, p):
             return v[min(len(v) - 1, int(len(v) * p))] / 1000 if v else 0.0
 
-        return ("%.1f fps, %.1f Mbit/s | capture->on-screen ms: p50 %.1f "
+        return ("%.1f fps, %.1f Mbit/s | dequeue->ack ms: p50 %.1f "
                 "p95 %.1f max %.1f | encode %.1f, relay %.1f, tablet %.1f, link rtt %.1f | backend %s" % (
                     frames / dt, nbytes * 8 / dt / 1e6, pct(lat, .5),
                     pct(lat, .95), pct(lat, 1.0),
@@ -595,6 +591,7 @@ class Daemon:
         self.capture = None
         self.client = None
         self.client_synced = False      # has it been sent a keyframe yet?
+        self.keyframe_timer = None
         self.sprite = None              # last cursor image, for late joiners
         self.pointer = None
         self.pointer_on = False
@@ -680,8 +677,13 @@ class Daemon:
                 self.stats.frames += 1
                 self.stats.bytes += len(body)
                 self.stats.encode.append(spent)
-        self.send(client, record)
+        delivered = self.send(client, record)
         if kind == b"V":
+            if delivered and flags & 1:
+                with self.ack_cond:
+                    if self.capture is source and self.client is client:
+                        self.client_synced = True
+                        self._cancel_keyframe_deadline()
             with self.stats.lock:
                 self.stats.backends.add(source.backend)
                 self.stats.relay.append(
@@ -712,7 +714,6 @@ class Daemon:
                 self.ack_cond.wait(left)
             if self.capture is not source or self.client is not client:
                 return False
-            self.client_synced = True
             self.sent += 1
             if captured_us:
                 if len(self.capture_times) >= 64:
@@ -729,6 +730,8 @@ class Daemon:
                 client.sendall(data)
         except OSError as exc:
             self.drop_client(client, f"send failed: {exc}")
+            return False
+        return True
 
     # mutter sends the pointer image only when the pointer's shape changes,
     # never when a stream starts. A tablet that has just connected would
@@ -836,6 +839,12 @@ class Daemon:
                         self.pending_input_dpi = dpi
                         self._open_input_if_ready(capture)
                 else:
+                    with self.ack_cond:
+                        if not self.client_synced:
+                            self.keyframe_timer = threading.Timer(
+                                Capture.IDR_TIMEOUT_S, self._keyframe_expired, args=(self.capture, conn))
+                            self.keyframe_timer.daemon = True
+                            self.keyframe_timer.start()
                     self.capture.command("idr")
             except Exception as exc:
                 log.error("could not start the display: %s", exc)
@@ -888,6 +897,7 @@ class Daemon:
             log.info("tablet disconnected (%s)", why)
             with self.ack_cond:
                 self.client = None
+                self._cancel_keyframe_deadline()
                 self.ack_cond.notify_all()
             if self.capture is not None:
                 self.capture.cancel_idr()
@@ -916,7 +926,20 @@ class Daemon:
             if self.client is None:
                 self.teardown("no client")
 
-    def teardown(self, why):
+    def _cancel_keyframe_deadline(self):
+        if self.keyframe_timer is not None:
+            self.keyframe_timer.cancel()
+            self.keyframe_timer = None
+
+    def _keyframe_expired(self, capture, client):
+        with self.lock:
+            with self.ack_cond:
+                if self.capture is not capture or self.client is not client or self.client_synced:
+                    return
+            log.error("tdcap did not deliver a reconnect keyframe in time")
+            self.teardown("reconnect keyframe timed out", kill_capture=True)
+
+    def teardown(self, why, *, kill_capture=False):
         with self.lock:
             if self.linger is not None:
                 self.linger.cancel()
@@ -931,6 +954,7 @@ class Daemon:
             with self.ack_cond:
                 capture, self.capture = self.capture, None
                 client, self.client = self.client, None
+                self._cancel_keyframe_deadline()
                 self.pointer = None
                 self.ack_cond.notify_all()
             if client is not None:
@@ -944,7 +968,10 @@ class Daemon:
                     log.exception("could not close tablet connection")
             if capture is not None:
                 log.info("removing the virtual monitor (%s)", why)
-                capture.stop()
+                if kill_capture:
+                    capture.stop(kill=True)
+                else:
+                    capture.stop()
 
     # -- housekeeping -------------------------------------------------------
 

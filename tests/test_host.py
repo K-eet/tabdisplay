@@ -445,7 +445,7 @@ class DaemonTest(unittest.TestCase):
             finally:
                 child.kill()
 
-    def test_capture_idr_retry_does_not_outlive_disconnect_and_kills_on_timeout(self):
+    def test_capture_idr_retry_does_not_outlive_disconnect_or_deadline(self):
         capture = td.Capture(None, None, 128, 96, None, Mock(), Mock(), codec="h264")
         capture.proc = Mock()
         capture.proc.stdin.write.return_value = None
@@ -459,9 +459,69 @@ class DaemonTest(unittest.TestCase):
             capture.proc.stdin.write.assert_called_once_with(b"idr\n")
             capture.command("idr")
             ticket, _ = timer.call_args.kwargs["args"]
-            with self.assertLogs("tabdisplay", "ERROR"):
-                callback(ticket, 0)
-            capture.proc.kill.assert_called_once_with()
+            callback(ticket, 0)
+            self.assertIsNone(capture._pending_idr)
+            capture.proc.kill.assert_not_called()
+
+    def assert_reconnect_timeout_cleans_up(self, helper, denied=False):
+        args = td.build_parser().parse_args(["--no-input"])
+        with self.capture_handshake(args, helper) as (daemon, connect, _), \
+                patch.object(td.threading, "Timer") as timer:
+            connect(3, 0)
+            capture = daemon.capture
+            with daemon.ack_cond:
+                self.assertIsNone(daemon.client)
+            client = Mock()
+            verified_cleanup = False
+
+            def read(conn):
+                nonlocal verified_cleanup
+                if conn.settimeout.call_count == 1:
+                    return "H", hello()
+                keyframe_timer = daemon.keyframe_timer
+                self.assertIsNotNone(keyframe_timer, "reconnect must monitor keyframe delivery")
+                self.assertFalse(daemon.client_synced)
+                deadline = [call for call in timer.call_args_list if call.args[1] == daemon._keyframe_expired]
+                self.assertEqual(len(deadline), 1)
+                client.close.assert_not_called()
+                with self.assertLogs("tabdisplay", "ERROR") as logs:
+                    deadline[0].args[1](*deadline[0].kwargs["args"])
+                self.assertIn("did not deliver a reconnect keyframe", "\n".join(logs.output))
+                if denied:
+                    self.assertIn("PermissionError", "\n".join(logs.output))
+                client.shutdown.assert_called_once_with(td.socket.SHUT_RDWR)
+                client.close.assert_called_once()
+                self.assertTrue(capture.stopped)
+                self.assertIsNone(capture.session)
+                self.assertIsNone(daemon.capture)
+                self.assertIsNone(daemon.client)
+                verified_cleanup = True
+                raise ConnectionError
+
+            with patch.object(td, "read_msg", side_effect=read):
+                daemon.handle_client(client)
+            self.assertTrue(verified_cleanup, "timeout did not finish reconnect cleanup")
+
+    def test_reconnect_times_out_even_when_helper_accepts_idr_write(self):
+        with subprocess.Popen(
+            [sys.executable, "-c", "import os,time; os.write(1, b'E\\x06\\x00\\x00\\x00' b'2:x264'); time.sleep(60)"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0
+        ) as helper, open(f"/proc/self/fd/{helper.stdin.fileno()}", "rb", buffering=0) as reader:
+            try:
+                os.set_blocking(reader.fileno(), False)
+                self.assert_reconnect_timeout_cleans_up(helper)
+                self.assertEqual(helper.returncode, -signal.SIGKILL)
+                self.assertEqual(reader.read(4), b"idr\n")
+            finally:
+                if helper.returncode is None:
+                    helper.kill()
+
+    def test_reconnect_timeout_cleans_up_even_when_helper_kill_fails(self):
+        helper = Mock()
+        helper.kill.side_effect = PermissionError("helper kill denied")
+        self.assert_reconnect_timeout_cleans_up(helper, denied=True)
+        helper.stdin.write.assert_called_once_with(b"idr\n")
+        helper.kill.assert_called_once_with()
 
     def test_pump_cleanup_runs_when_stdout_close_or_reap_raises(self):
         args = td.build_parser().parse_args(["--no-input"])
@@ -838,6 +898,7 @@ class StatsTest(unittest.TestCase):
         daemon._reserve_video_frame = Mock(return_value=True)
         daemon.send = Mock()
         frame = struct.pack("<QIB", 0, 1, 1)
+        daemon.keyframe_timer = None
 
         def capture(backend):
             daemon.capture = SimpleNamespace(backend="unknown")
@@ -863,7 +924,7 @@ class StatsTest(unittest.TestCase):
         s.latency = [30000, 40000, 50000]
         s.held, s.encode, s.relay, s.rtt = [15000], [12000], [100], [3000]
         line = s.report()
-        self.assertIn("p50 40.0", line)
+        self.assertIn("dequeue->ack ms: p50 40.0", line)
         self.assertIn("link rtt 3.0", line)
         self.assertIsNone(s.report())
 

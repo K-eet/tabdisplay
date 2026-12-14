@@ -78,9 +78,21 @@ class CaptureOwnershipTest(unittest.TestCase):
         def check_replacement(conn):
             source.command.assert_called_once_with("idr")
             source.stop.assert_not_called()
+            deadline = daemon.keyframe_timer
+            self.assertIsNotNone(deadline)
+
+            def send_keyframe(data):
+                self.assertEqual(data, record)
+                self.assertFalse(daemon.client_synced, "must wait for the write to finish")
+                self.assertIs(daemon.keyframe_timer, deadline)
+
+            conn.sendall.side_effect = send_keyframe
             daemon.on_record(source, record[:5], body)
             conn.sendall.assert_called_with(record)
             self.assertTrue(daemon.client_synced)
+            self.assertIsNone(daemon.keyframe_timer)
+            daemon._keyframe_expired(source, conn)
+            source.stop.assert_not_called()
             self.assertEqual(daemon.sent, 1)
 
         self.reconnect(source.size, check_replacement)
