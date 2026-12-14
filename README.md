@@ -141,6 +141,9 @@ to retry a failed or skipped check on the same hardware and Git commit without
 losing earlier attempts. Both runs must have no tracked Git modifications;
 untracked reports and artifacts do not prevent resuming. A failed requested
 check exits with status 1.
+Resume checks that saved passes and their evidence files are intact and match
+the recorded run, guarding against stale, partial, corrupted, or mismatched
+reports. It does not authenticate a deliberately forged report.
 
 The motion check measures VAAPI and x264 separately: FPS, ACKs per second,
 CPU use for `tdcap` and `tabdisplayd` (100% = one CPU core), and

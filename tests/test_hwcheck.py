@@ -1,3 +1,4 @@
+import hashlib
 import json
 import re
 import struct
@@ -223,15 +224,51 @@ class ReportTest(unittest.TestCase):
     def sample_report(self, root, specs=None):
         facts = hw.machine_facts(FakeRunner(), "tablet")
         facts["gpu"]["render_nodes"]["/dev/dri/renderD128"] = {"device_path": "/sys/device"}
+        facts["tablet"]["api"] = hw.CHARGER_API
         specs = specs or [spec for spec in hw.CHECKS if spec.id == "motion-benchmark"]
         report = hw.RunReport(facts, str(root))
         for spec in specs:
             artifacts = [f"{spec.number}/{name}" for name in spec.logs]
             screenshots = [f"{spec.number}/screenshots/{name}" for name in spec.screenshots]
-            measurements, samples, backends = {}, [], []
+            measurements, samples, backends = {}, [], list(spec.backends)
+            bodies = {f"{spec.number}/{name}": b"saved check evidence\n" for name in spec.logs}
+            for backend in spec.backends:
+                name = "h264.log" if spec.number == 3 else f"{backend}.log" if spec.benchmark else spec.logs[0]
+                bodies[f"{spec.number}/{name}"] += f"tdcap: using {'VAAPI' if backend == 'vaapi' else backend} encoder\n".encode()
+            bodies.update({path: hw.PNG_HEADER + b"image" for path in screenshots})
+            stream_evidence = []
+            for label, count in spec.fresh_streams:
+                name = f"{spec.number}/{label}"
+                host = bodies[name].decode() + f"{hw.CONNECTION}1\n{hw.DECODER_ACK}1\n"
+                for step in range(count):
+                    start = len(host)
+                    host += f"{hw.STREAM_ACK}1 captured_us={101 + step}\n"
+                    stream_evidence.append(dict(log=name, peer="1", start=start, end=len(host),
+                                                cutoff=100 + step, frames=1))
+                bodies[name] = host.encode()
+            if spec.id in {"tablet-decode-codecs", "hevc-refusal"}:
+                for codec, label in (("h264", "H.264"), ("hevc", "HEVC")) if spec.number == 14 else (("hevc-refusal", ""),):
+                    name = f"{spec.number}/{codec}.log"
+                    host = f"{hw.CONNECTION}1\n{hw.DECODER_ACK}1\n"
+                    if spec.number == 14:
+                        host += f"tablet connected: 1x1; selected codec {codec} (requested)\n"
+                        bodies[f"{spec.number}/{codec}-logcat.log"] = (
+                            f"tabdisplay: connected: 1x1 {label}\ntabdisplay: decoder MediaCodec (tuned)\n".encode())
+                    else:
+                        host += "tdcap: using x264 encoder\n"
+                        host += "rejected connection: no common video codec (tablet mask 0x2; x264: h264)\n"
+                    length = len(host)
+                    host += f"{hw.STREAM_ACK}1 captured_us=101\n{hw.STREAM_ACK}1 captured_us=102\n"
+                    stream_evidence.append(dict(log=name, peer="1", start=length, end=len(host), cutoff=100, frames=2))
+                    bodies[name] = host.encode()
             if spec.id == "motion-benchmark":
                 for backend in ("vaapi", "x264"):
-                    backends.append(backend)
+                    if backend not in backends:
+                        backends.append(backend)
+                    path = f"{spec.number}/{backend}.log"
+                    if path not in artifacts:
+                        artifacts.append(path)
+                    bodies[path] = bodies.get(path, b"") + STAT.encode()
                     sample, = hw.parse_stats(STAT, backend=backend, log_path=f"{spec.number}/{backend}.log")
                     samples.append(sample)
                     measurements[backend] = {
@@ -247,18 +284,22 @@ class ReportTest(unittest.TestCase):
                         "acks_per_second": 60.0,
                         "cpu_percent_of_one_core": {"tdcap": 20.0, "tabdisplayd": 10.0},
                     }
+            for item, body in bodies.items():
+                path = Path(root) / item
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(body)
             report.record(hw.CheckOutcome(
                 spec.number, spec.id, "pass", tablet_stats=samples, screenshots=screenshots,
                 artifacts=artifacts + screenshots, measurements=measurements,
                 identity={**hw.hardware_identity(facts), "commit": facts["git_commit"], "backend": backends},
-                tablet=facts["tablet"],
+                tablet=facts["tablet"], stream_evidence=stream_evidence,
             ))
         return report
 
     def test_report_round_trip_and_atomic_overwrite(self):
-        with TemporaryDirectory() as root:
+        with TemporaryDirectory() as root, TemporaryDirectory() as artifacts:
             path = Path(root) / "results.json"
-            report = self.sample_report("./artifacts")
+            report = self.sample_report(artifacts)
             report.save(path)
             self.assertEqual(hw.RunReport.load(path), report)
             self.assertEqual(json.loads(path.read_text())["outcomes"][0]["tablet_stats"][0][hw.ACK_LATENCY]["p50"], 39.6)
@@ -397,6 +438,7 @@ class ReportTest(unittest.TestCase):
                     self.assertEqual(hw.main(["--resume", str(path)], current, say=printed.append), 1)
                     self.assertIn("tracked Git modifications", printed[-1])
                     self.assertEqual(path.read_bytes(), original)
+                    self.assertEqual(current.commands, [])
             spec.run.assert_called_once()
 
     def test_resume_reports_incompatible_saved_stats_schema(self):
@@ -458,6 +500,7 @@ class ReportTest(unittest.TestCase):
                 (("service_restore_errors",), [{}]),
                 ((*facts, "encoder_backend"), [{}]),
                 ((*facts, "tablet", "model"), []),
+                ((*facts, "tablet", "api"), "999"),
                 ((*facts, "gpu", "render_nodes", "/dev/dri/renderD128", "device_path"), []),
                 ((*facts, "preflight"), ["invalid"]),
                 ((*facts, "preflight_summary", "PASS"), False),
@@ -508,6 +551,15 @@ class ReportTest(unittest.TestCase):
             self.assertEqual(path.read_bytes(), original)
             baseline = json.loads(original)
 
+            def resume_rejects(number=None):
+                before = path.read_bytes()
+                runner, printed = FakeRunner(), []
+                args = ["--resume", str(path)] + (["--only", str(number)] if number else [])
+                self.assertEqual(hw.main(args, runner, say=printed.append), 1)
+                self.assertIn("Incompatible report schema; start a new report.", printed[-1])
+                self.assertEqual(path.read_bytes(), before)
+                self.assertEqual(runner.commands, [])
+
             def reject(number, key, value, *, latest=True):
                 data = json.loads(original)
                 outcome = data["outcomes"][number - 1]
@@ -515,13 +567,32 @@ class ReportTest(unittest.TestCase):
                 if latest:
                     outcome["attempts"][-1][key] = value
                 path.write_text(json.dumps(data))
-                before = path.read_bytes()
-                runner, printed = FakeRunner(), []
-                self.assertEqual(hw.main(["--resume", str(path), "--only", str(number)],
-                                         runner, say=printed.append), 1)
-                self.assertIn("Incompatible report schema; start a new report.", printed[-1])
-                self.assertEqual(path.read_bytes(), before)
-                self.assertEqual(runner.commands, [])
+                resume_rejects(number)
+
+            def reseal(outcome):
+                attempt = outcome["attempts"][-1]
+                snapshot = {key: value for key, value in attempt.items() if key != "evidence_sha256"}
+                digests = {item: hashlib.sha256((Path(root) / item).read_bytes()).hexdigest()
+                           for item in attempt["artifacts"]}
+                payload = [outcome["id"], outcome["number"], snapshot, digests]
+                outcome["evidence_sha256"] = attempt["evidence_sha256"] = hashlib.sha256(
+                    json.dumps(payload, sort_keys=True).encode()).hexdigest()
+
+            def replace_evidence(item, replacement, number, *, fresh_digest=False):
+                artifact = Path(root) / item
+                contents = artifact.read_bytes()
+                try:
+                    if replacement is None:
+                        artifact.unlink()
+                    else:
+                        artifact.write_bytes(replacement)
+                    data = json.loads(original)
+                    if fresh_digest:
+                        reseal(data["outcomes"][number - 1])
+                    path.write_text(json.dumps(data))
+                    resume_rejects(number)
+                finally:
+                    artifact.write_bytes(contents)
 
             for spec in specs:
                 with self.subTest(check=spec.id, error="missing log"):
@@ -533,6 +604,27 @@ class ReportTest(unittest.TestCase):
                     reject(spec.number, "identity", {**outcome["identity"], "commit": "different"})
                 with self.subTest(check=spec.id, error="contradictory latest attempt"):
                     reject(spec.number, "status", "fail", latest=False)
+                for item in outcome["artifacts"]:
+                    with self.subTest(check=spec.id, artifact=item, error="missing file"):
+                        replace_evidence(item, None, spec.number)
+                with self.subTest(check=spec.id, error="modified non-empty evidence"):
+                    replace_evidence(f"{spec.number}/{spec.logs[0]}", b"overwritten log\n", spec.number)
+                if spec.backends:
+                    with self.subTest(check=spec.id, error="no encoder recorded"):
+                        data = json.loads(original)
+                        changed = data["outcomes"][spec.number - 1]
+                        changed["attempts"][-1]["identity"]["backend"] = changed["identity"]["backend"] = []
+                        reseal(changed)
+                        path.write_text(json.dumps(data))
+                        resume_rejects(spec.number)
+                if spec.fresh_streams:
+                    with self.subTest(check=spec.id, error="no post-prompt observations"):
+                        data = json.loads(original)
+                        changed = data["outcomes"][spec.number - 1]
+                        changed["attempts"][-1]["stream_evidence"] = changed["stream_evidence"] = []
+                        reseal(changed)
+                        path.write_text(json.dumps(data))
+                        resume_rejects(spec.number)
 
             reject(17, "attempts", [], latest=False)
             reject(17, "number", 16, latest=False)
@@ -541,6 +633,52 @@ class ReportTest(unittest.TestCase):
             reject(17, "identity", {**baseline["outcomes"][16]["identity"], "host": "different"})
             reject(13, "screenshots", baseline["outcomes"][12]["screenshots"][:-1])
             reject(13, "identity", {**baseline["outcomes"][12]["identity"], "tablet_serial": "different"})
+            replace_evidence("13/screenshots/resize.png", b"invalid PNG", 13, fresh_digest=True)
+            replace_evidence("1/daemon.log", b"", 1, fresh_digest=True)
+            replace_evidence("20/hevc-refusal.log", b"", 20, fresh_digest=True)
+            replace_evidence("20/hevc-refusal.log", b"tablet disconnected\nno captures", 20, fresh_digest=True)
+            refusal_log = (Path(root) / "20/hevc-refusal.log").read_bytes()
+            replace_evidence("20/hevc-refusal.log", refusal_log.replace(b"rejected connection", b"accepted connection"),
+                             20, fresh_digest=True)
+            replace_evidence("20/hevc-refusal.log", refusal_log.replace(b"captured_us=102", b"captured_us=101"),
+                             20, fresh_digest=True)
+            forced_log = (Path(root) / "19/forced-x264.log").read_bytes()
+            replace_evidence("19/forced-x264.log", forced_log.replace(b"using x264 encoder", b"using none encoder"),
+                             19, fresh_digest=True)
+            android_log = (Path(root) / "14/h264-logcat.log").read_bytes()
+            replace_evidence("14/h264-logcat.log", android_log.replace(b" (tuned)", b""), 14, fresh_digest=True)
+            for key in ("duplicate", "backend subset", "API 33", "API 999"):
+                with self.subTest(error=key):
+                    data = json.loads(original)
+                    if key == "duplicate":
+                        data["outcomes"].append(data["outcomes"][0])
+                    elif key == "backend subset":
+                        data["machine_facts"]["encoder_backend"] = []
+                    else:
+                        data["machine_facts"]["tablet"]["api"] = key.split()[-1]
+                    path.write_text(json.dumps(data))
+                    resume_rejects()
+
+            for invalid in ("negative CPU", "negative latency", "unordered latency", "zero FPS", "excessive FPS"):
+                with self.subTest(error=invalid):
+                    data = json.loads(original)
+                    motion = data["outcomes"][16]
+                    trial = motion["measurements"]["x264"]
+                    if invalid == "negative CPU":
+                        trial = motion["measurements"]["vaapi"]
+                        trial["windows"][0]["cpu_seconds"]["tdcap"] = -1.0
+                        trial["cpu_percent_of_one_core"]["tdcap"] = 0.0
+                    else:
+                        for window in trial["windows"]:
+                            if invalid.endswith("FPS"):
+                                window["stats"]["fps"] = trial["fps"] = 0.0 if invalid == "zero FPS" else 1001.0
+                            else:
+                                bad_p50 = -1.0 if invalid == "negative latency" else 57.0
+                                window["stats"][hw.ACK_LATENCY]["p50"] = trial[hw.ACK_LATENCY]["p50"] = bad_p50
+                    motion["attempts"][-1]["measurements"] = motion["measurements"]
+                    reseal(motion)
+                    path.write_text(json.dumps(data))
+                    resume_rejects(17)
             for spec in specs:
                 spec.run.assert_not_called()
 
@@ -554,6 +692,21 @@ class ReportTest(unittest.TestCase):
             report.save(path)
             self.assertEqual(hw.RunReport.load(path), report)
             self.assertIn(17, [spec.number for spec in hw.selected_checks({17}, 1, report.outcomes)])
+
+    def test_recording_a_pass_requires_preserving_the_live_evidence(self):
+        with TemporaryDirectory() as root:
+            report = self.sample_report(root)
+            live_pass, = report.outcomes
+            (Path(root) / "17/vaapi.log").unlink()
+            report.outcomes.clear()
+            report.record(replace(live_pass, attempts=[], evidence_sha256=None))
+            outcome, = report.outcomes
+            self.assertEqual(outcome.status, "fail")
+            self.assertIn("Could not preserve pass evidence", outcome.detail)
+            self.assertIsNone(outcome.evidence_sha256)
+            path = Path(root) / "report.json"
+            report.save(path)
+            self.assertEqual(hw.RunReport.load(path), report)
 
     def test_host_only_warns_before_stopping_user_service(self):
         service = ("systemctl", "--user")
