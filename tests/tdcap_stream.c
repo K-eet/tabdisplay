@@ -153,15 +153,20 @@ static int queue_fixture_buffer(struct pw_stream *s, struct pw_buffer *b)
     return 0;
 }
 
-static void submit_pixels(struct pw_buffer *b)
+static uint64_t submit_pixels(struct pw_buffer *b, int queue)
 {
     pw_thread_loop_lock(loop);
+    if (queue) slot_us = now_us() + interval_us;
     dequeue_next = b;
     returned = NULL;
     callbacks->process(NULL);
+    assert(!queue || held == b);
+    if (queue) held_at = 1;  /* An older arrival than the preceding encoded timestamp. */
+    uint64_t arrival = held ? held_at : 0;
     if (held) on_pace_timer(NULL, 1);
     assert(returned == b);
     pw_thread_loop_unlock(loop);
+    return arrival;
 }
 
 static void read_record_bytes(void *data, size_t size)
@@ -188,9 +193,9 @@ static AVCodecContext *open_decoder(void)
 }
 
 static void check_video(AVCodecContext *dec, AVPacket *packet, AVFrame *frame,
-                        int shade, int key)
+                        int shade, int key, uint64_t captured_us)
 {
-    uint8_t record[5], video[13];
+    uint8_t record[5], video[21];
     uint32_t size;
     read_record_bytes(record, sizeof record);
     assert(record[0] == 'V');
@@ -198,6 +203,11 @@ static void check_video(AVCodecContext *dec, AVPacket *packet, AVFrame *frame,
     assert(size > sizeof video + 4 && size <= WIDTH * HEIGHT * 4);
     read_record_bytes(video, sizeof video);
     assert(video[12] == key);
+    uint64_t ts, origin;
+    memcpy(&ts, video, sizeof ts);
+    memcpy(&origin, video + 13, sizeof origin);
+    assert(origin == (captured_us == UINT64_MAX ? ts : captured_us));
+    if (captured_us == 1) assert(ts > origin);
     assert(av_new_packet(packet, size - sizeof video) == 0);
     read_record_bytes(packet->data, packet->size);
     assert(memcmp(packet->data, "\0\0\0\1", 4) == 0);
@@ -235,21 +245,23 @@ static void *exercise_stream(void *unused)
     int shade = 0;
     for (int i = 0; i < FRAME_COUNT; i++) {
         if (i == RESET_AT) {
+            assert(write(command_fd, "refine\n", 7) == 7);
+            check_video(dec, packet, frame, shade, 0, 0);
             avcodec_free_context(&dec);
             dec = open_decoder();
             assert(write(command_fd, "idr\n", 4) == 4);
-            check_video(dec, packet, frame, shade, 1);
+            check_video(dec, packet, frame, shade, 1, 0);
         }
         shade = 32 + i * 32;
         for (int y = 0; y < HEIGHT; y++)
             memset(pixels + OFFSET + y * STRIDE, shade, WIDTH * 4);
-        submit_pixels(&pw_buffer);
+        uint64_t held_us = submit_pixels(&pw_buffer, i == 1);
         if (i == 0) {
             uint8_t encoder_record[9];
             read_record_bytes(encoder_record, sizeof encoder_record);
             assert(memcmp(encoder_record, "E\4\0\0\0x264", sizeof encoder_record) == 0);
         }
-        check_video(dec, packet, frame, shade, i == 0);
+        check_video(dec, packet, frame, shade, i == 0, held_us ? held_us : UINT64_MAX);
     }
 
     av_frame_free(&frame);

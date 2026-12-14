@@ -28,7 +28,8 @@ Wire protocol, both directions: [u8 type][u32 LE length][payload].
          Positions and pressure are 0..65535 across the picture.
   host -> tablet
     'C'  u16 version, u32 width, u32 height, u8 codec (0 H.264, 1 HEVC)
-    'V' 'P' 'S'  tdcap records, passed through unchanged (see tdcap.c)
+    'V'  u64 frame timestamp, u32 us spent, u8 flags, Annex B access unit
+    'P' 'S'  tdcap cursor records, passed through unchanged (see tdcap.c)
     'T'  u64 host clock; echoed back, which measures the link round trip
 """
 import argparse
@@ -61,6 +62,7 @@ DC_PATH = "/org/gnome/Mutter/DisplayConfig"
 log = logging.getLogger("tabdisplay")
 DEBUG = bool(os.environ.get("TABDISPLAY_DEBUG"))
 CODEC_IDS = {"h264": 0, "hevc": 1}
+CAPTURE_VIDEO = struct.Struct("<QIBQ")
 
 
 def recv_exact(sock, n):
@@ -385,7 +387,15 @@ class Capture:
                     if not chunk:
                         raise EOFError
                     body += chunk
-                self.on_record(self, head, bytes(body))
+                if head[:1] == b"V":
+                    if len(body) < CAPTURE_VIDEO.size:
+                        raise ValueError("short video record from tdcap")
+                    captured_us = CAPTURE_VIDEO.unpack_from(body)[3]
+                    video = bytes(body[:13] + body[CAPTURE_VIDEO.size:])
+                    self.on_record(self, b"V" + struct.pack("<I", len(video)), video,
+                                   captured_us=captured_us)
+                else:
+                    self.on_record(self, head, bytes(body))
         except (EOFError, OSError, ValueError):
             pass
         code = self.proc.wait()
@@ -492,6 +502,7 @@ class Daemon:
         self.input = None               # virtual touchscreen + pen
         self.pending_input_dpi = None
         self.sent = self.acked = 0
+        self.capture_times = {}
         self.ack_cond = threading.Condition()
         self.send_lock = threading.Lock()
         self.linger = None
@@ -520,7 +531,7 @@ class Daemon:
 
     # -- records from tdcap (tdcap-out thread) ------------------------------
 
-    def on_record(self, source, head, body):
+    def on_record(self, source, head, body, *, captured_us=0):
         kind = head[:1]
         with self.ack_cond:
             if self.capture is not source:
@@ -561,16 +572,16 @@ class Daemon:
         if client is None:
             return
         if kind == b"V":
-            if not self._reserve_video_frame(source, client, bool(body[12] & 1)):
+            ts, spent, flags = struct.unpack_from("<QIB", body)
+            if not self._reserve_video_frame(source, client, bool(flags & 1), ts, captured_us):
                 return
             with self.stats.lock:
                 self.stats.backends.add(source.backend)
                 self.stats.frames += 1
                 self.stats.bytes += len(body)
-                self.stats.encode.append(struct.unpack_from("<I", body, 8)[0])
+                self.stats.encode.append(spent)
         self.send(client, record)
         if kind == b"V":
-            ts, spent = struct.unpack_from("<QI", body)
             with self.stats.lock:
                 self.stats.backends.add(source.backend)
                 self.stats.relay.append(
@@ -586,7 +597,7 @@ class Daemon:
             if rect:
                 self.scrubber.scrub(*rect, delay=0.12)
 
-    def _reserve_video_frame(self, source, client, is_keyframe):
+    def _reserve_video_frame(self, source, client, is_keyframe, ts, captured_us):
         with self.ack_cond:
             if self.capture is not source or self.client is not client:
                 return False
@@ -603,7 +614,14 @@ class Daemon:
                 return False
             self.client_synced = True
             self.sent += 1
+            if captured_us:
+                if len(self.capture_times) >= 64:
+                    del self.capture_times[next(iter(self.capture_times))]
+                self.capture_times[ts] = captured_us
             return True
+
+    def on_video_ack(self, captured_us):
+        pass
 
     def send(self, client, data):
         try:
@@ -702,6 +720,7 @@ class Daemon:
                         if cached:
                             conn.sendall(cached)
                     self.sent = self.acked = 0
+                    self.capture_times.clear()
                     self.client_synced = False
                     self.client = conn
                     if self.capture is None:
@@ -733,6 +752,7 @@ class Daemon:
                     with self.ack_cond:
                         if self.client is not conn:
                             break
+                        self.on_video_ack(self.capture_times.pop(ts, 0))
                         self.acked += 1
                         self.ack_cond.notify_all()
                         with self.stats.lock:

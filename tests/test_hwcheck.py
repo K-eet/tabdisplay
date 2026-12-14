@@ -543,8 +543,10 @@ class HardwareHelpersTest(unittest.TestCase):
             def handle_client(self, conn):
                 td.read_msg(conn)
                 self.client = conn
-                td.read_msg(conn)
-                td.read_msg(conn)
+                for _ in range(2):
+                    _, origin = td.read_msg(conn)
+                    if self.client is conn:
+                        self.on_video_ack(origin)
 
         def read(conn):
             kind, payload, replace_peer = next(conn)
@@ -555,21 +557,24 @@ class HardwareHelpersTest(unittest.TestCase):
         td = SimpleNamespace(Daemon=Daemon, read_msg=read, log=Mock(), GLib=Mock())
         hw.trace_connections(td, all_acks=True)
         daemon = td.Daemon()
-        hello, ack = ("H", b"", False), ("A", struct.pack("<QI", 1234, 0), False)
-        daemon.handle_client(iter([hello, ("A", bytes(12), True), ack]))
-        daemon.handle_client(iter([hello, ack, ack]))
+        hello, ack = ("H", None, False), ("A", 1234, False)
+        daemon.handle_client(iter([hello, ("A", 0, True), ack]))
+        daemon.handle_client(iter([hello, ack, ("A", 0, False)]))
         self.assertEqual(td.log.info.call_args_list, [
             call("%s%d", hw.CONNECTION, 1),
             call("%s%d", hw.CONNECTION, 2),
             call("%s%d", hw.DECODER_ACK, 2),
-            call("%s%d capture_us=%d", hw.STREAM_ACK, 2, 1234),
-            call("%s%d capture_us=%d", hw.STREAM_ACK, 2, 1234),
+            call("%s%d captured_us=%d", hw.STREAM_ACK, 2, 1234),
+            call("%s%d captured_us=%d", hw.STREAM_ACK, 2, 0),
         ])
         _, registered_signal, callback = td.GLib.unix_signal_add.call_args.args
         self.assertEqual(registered_signal, hw.signal.SIGUSR1)
         daemon.capture = Mock()
+        daemon.layout = SimpleNamespace(virtual_rect=(10, 20, 30, 40))
+        daemon.scrubber = Mock()
         self.assertTrue(callback())
-        daemon.capture.command.assert_called_once_with("idr")
+        daemon.scrubber.scrub.assert_called_once_with(10, 20, 30, 40)
+        daemon.capture.command.assert_not_called()
 
     def test_forced_x264_requires_backend_then_decoder_ack_before_owner_verdict(self):
         for error in ("backend missing", "decoder ACK missing"):
@@ -608,18 +613,21 @@ class HardwareHelpersTest(unittest.TestCase):
         td = hw.daemon_module()
         mask = 1 << td.CODEC_IDS["hevc"]
         log = Path("hevc-refusal.log")
-        start = f"{hw.CONNECTION}1\n{hw.DECODER_ACK}1\n{hw.STREAM_ACK}1 capture_us=80\n"
+        start = f"{hw.CONNECTION}1\n{hw.DECODER_ACK}1\n{hw.STREAM_ACK}1 captured_us=80\n"
         refusal = f"rejected connection: no common video codec (tablet mask 0x{mask:x}; x264: h264)\n"
-        fresh = f"{hw.STREAM_ACK}1 capture_us=101\n{hw.STREAM_ACK}1 capture_us=102\n"
-        queued = f"{hw.STREAM_ACK}1 capture_us=99\n{hw.STREAM_ACK}1 capture_us=100\n"
+        fresh = f"{hw.STREAM_ACK}1 captured_us=101\n{hw.STREAM_ACK}1 captured_us=102\n"
+        queued = f"{hw.STREAM_ACK}1 captured_us=99\n{hw.STREAM_ACK}1 captured_us=100\n"
+        replayed = f"{hw.STREAM_ACK}1 captured_us=0\n" * 2
         for initial, reply, suffix, error in (
             (start, b"", refusal + queued + fresh, None),
             (start, b"C", refusal + fresh, "did not close"),
             (start, b"", fresh, "rejected connection"),
-            (start, b"", refusal + f"{hw.CONNECTION}3\n{hw.STREAM_ACK}3 capture_us=101\n" * 2,
+            (start, b"", refusal + f"{hw.CONNECTION}3\n{hw.STREAM_ACK}3 captured_us=101\n" * 2,
              "disconnected or was replaced"),
             (start, b"", refusal + queued + fresh.splitlines()[0] + "\n", "decoder ACK on connection 1"),
             (start, b"", refusal + queued, "decoder ACK on connection 1"),
+            (start, b"", refusal + replayed, "decoder ACK on connection 1"),
+            (start, b"", refusal + fresh.splitlines(keepends=True)[0] * 2, "decoder ACK on connection 1"),
             (start, b"", refusal + "tablet disconnected (connection closed)\n" + fresh,
              "disconnected or was replaced"),
             (f"{hw.CONNECTION}1\n", b"", refusal + fresh, "first decoder ACK"),
@@ -771,7 +779,7 @@ class HardwareHelpersTest(unittest.TestCase):
 
                 def request_frame(log):
                     peer = re.findall(rf"{hw.CONNECTION}(\d+)\b", logs[log])[-1]
-                    logs[log] += f"{hw.STREAM_ACK}{peer} capture_us=101\n"
+                    logs[log] += f"{hw.STREAM_ACK}{peer} captured_us=101\n"
 
                 def wait(log, pattern, offset=0, **_kwargs):
                     if pattern.startswith(hw.STREAM_ACK):
@@ -806,11 +814,14 @@ class HardwareHelpersTest(unittest.TestCase):
     def test_post_prompt_probe_rejects_stale_acks_and_rechecks_after_the_ack(self):
         log = Path("codec.log")
         start = f"{hw.CONNECTION}1\n{hw.DECODER_ACK}1\n"
-        fresh = f"{hw.STREAM_ACK}1 capture_us=101\n"
-        stale = f"{hw.STREAM_ACK}1 capture_us=100\n"
+        fresh = f"{hw.STREAM_ACK}1 captured_us=101\n"
+        stale = f"{hw.STREAM_ACK}1 captured_us=100\n"
+        replay = f"{hw.STREAM_ACK}1 captured_us=0\n"
         for during, ending, expected in (
             (fresh, "", None),
             (stale, "", "No fresh decoder ACK"),
+            (replay * 2, "", "No fresh decoder ACK"),
+            (replay + stale + fresh, "", None),
             (fresh, "tablet disconnected (connection closed)\n", "disconnected or was replaced"),
         ):
             with self.subTest(during=during, ending=ending):

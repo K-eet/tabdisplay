@@ -11,8 +11,9 @@
  * stdout: a sequence of records, all integers little-endian:
  *     u8 type, u32 payload length, payload
  *   'E' encoder  ASCII "vaapi" or "x264", once before media records
- *   'V' video   u64 capture time (CLOCK_MONOTONIC us), u32 us spent between
- *               capture and packet out, u8 flags (1 = keyframe),
+ *   'V' video   u64 frame timestamp (CLOCK_MONOTONIC us), u32 us spent between
+ *               timestamp and packet out, u8 flags (1 = keyframe),
+ *               u64 original PipeWire arrival time (0 for a re-encode),
  *               then one Annex B access unit
  *   'P' cursor  i32 x, i32 y, u8 visible   (stream pixels, hotspot applied
  *               by the receiver)
@@ -458,6 +459,9 @@ static void *encoder_thread(void *arg)
     AVFrame *last = NULL;
     AVPacket *pkt = av_packet_alloc();
     int64_t last_pts = 0;
+    /* An encoder can return a packet from an earlier submission. */
+    struct { int64_t pts; uint64_t captured_us; } origins[16] = {0};
+    unsigned next_origin = 0;
 
     for (;;) {
         pthread_mutex_lock(&mbox_lock);
@@ -468,6 +472,7 @@ static void *encoder_thread(void *arg)
             break;
         }
         AVFrame *f = pending;
+        uint64_t captured_us = f ? f->pts : 0;
         pending = NULL;
         if (!f) {
             f = av_frame_clone(last);
@@ -481,6 +486,9 @@ static void *encoder_thread(void *arg)
         if (f->pts <= last_pts) f->pts = last_pts + 1;
         last_pts = f->pts;
         f->pict_type = idr ? AV_PICTURE_TYPE_I : AV_PICTURE_TYPE_NONE;
+        origins[next_origin].pts = f->pts;
+        origins[next_origin].captured_us = captured_us;
+        next_origin = (next_origin + 1) % (sizeof origins / sizeof *origins);
 
         int err = avcodec_send_frame(enc, f);
         if (err < 0) avdie("encode", err);
@@ -489,11 +497,18 @@ static void *encoder_thread(void *arg)
                 uint64_t ts;
                 uint32_t spent;
                 uint8_t flags;
+                uint64_t captured_us;
             } h = {
                 .ts = pkt->pts,
                 .spent = (uint32_t)(now_us() - (uint64_t)pkt->pts),
                 .flags = (pkt->flags & AV_PKT_FLAG_KEY) ? 1 : 0,
             };
+            for (size_t i = 0; i < sizeof origins / sizeof *origins; i++) {
+                if (origins[i].pts == pkt->pts) {
+                    h.captured_us = origins[i].captured_us;
+                    break;
+                }
+            }
             emit('V', &h, sizeof h, pkt->data, pkt->size);
             av_packet_unref(pkt);
         }

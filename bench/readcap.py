@@ -22,18 +22,18 @@ while True:
     kind, ln = chr(head[0]), struct.unpack("<I", head[1:])[0]
     body = inp.read(ln)
     if kind == "V":
-        ts, sp, flags = struct.unpack("<QIB", body[:13])
+        ts, sp, flags, _ = struct.unpack_from("<QIBQ", body)
         n += 1
         if prev is not None:
             g = round((ts - prev) / 1000)
             gaps[g] = gaps.get(g, 0) + 1
         prev = ts
-        size += ln - 13
+        size += ln - 21
         spent.append(sp / 1000)
         if dump:
-            dump.write(body[13:])
+            dump.write(body[21:])
         if flags & 1:
-            print(f"keyframe {ln - 13} B", flush=True)
+            print(f"keyframe {ln - 21} B", flush=True)
     else:
         other[kind] = other.get(kind, 0) + 1
     now = time.monotonic()

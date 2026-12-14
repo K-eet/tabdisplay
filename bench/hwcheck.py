@@ -589,9 +589,8 @@ def trace_connections(td, *, all_acks=False):
                 td.GLib.unix_signal_add(td.GLib.PRIORITY_DEFAULT, signal.SIGUSR1, self.request_frame)
 
         def request_frame(self):
-            capture = self.capture
-            if capture is not None:
-                capture.command("idr")
+            if self.capture is not None and (rect := self.layout.virtual_rect):
+                self.scrubber.scrub(*rect)
             return True
 
         def handle_client(self, conn):
@@ -599,23 +598,20 @@ def trace_connections(td, *, all_acks=False):
             active.accepted = active.acknowledged = False
             super().handle_client(conn)
 
+        def on_video_ack(self, captured_us):
+            if not active.acknowledged:
+                active.acknowledged = True
+                td.log.info("%s%d", DECODER_ACK, active.id)
+            if all_acks:
+                td.log.info("%s%d captured_us=%d", STREAM_ACK, active.id, captured_us)
+
     def read_with_trace(conn):
         if not active.accepted:
             with active.daemon.ack_cond:
                 if active.daemon.client is conn:
                     active.accepted = True
                     td.log.info("%s%d", CONNECTION, active.id)
-        kind, payload = read_message(conn)
-        if active.accepted and (all_acks or not active.acknowledged) and kind == "A" and len(payload) >= 12:
-            with active.daemon.ack_cond:
-                if active.daemon.client is conn:
-                    if not active.acknowledged:
-                        active.acknowledged = True
-                        td.log.info("%s%d", DECODER_ACK, active.id)
-                    if all_acks:
-                        capture_us, = struct.unpack_from("<Q", payload)
-                        td.log.info("%s%d capture_us=%d", STREAM_ACK, active.id, capture_us)
-        return kind, payload
+        return read_message(conn)
 
     td.Daemon, td.read_msg = ConnectionTraceDaemon, read_with_trace
 
@@ -722,11 +718,12 @@ def verify_stream(ctx, log, peer, *, frames=1):
     for _ in range(frames):
         ctx.request_frame(log)
         while (remaining := deadline - time.monotonic()) > 0:
-            ack = ctx.wait(log, rf"{STREAM_ACK}{peer} capture_us=(\d+)\b|{STREAM_INTERRUPTED}|{CONNECTION}",
+            ack = ctx.wait(log, rf"{STREAM_ACK}{peer} captured_us=(\d+)\b|{STREAM_INTERRUPTED}|{CONNECTION}",
                            offset, timeout=remaining)
             offset += ack.end()
             require(ack[1] is not None, f"Tablet connection {peer} disconnected or was replaced in {log.name}")
             if int(ack[1]) > after_us:
+                after_us = int(ack[1])
                 break
         else:
             raise OSError(f"No fresh decoder ACK from connection {peer} in {log.name}")

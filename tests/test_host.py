@@ -7,7 +7,7 @@ import sys
 import threading
 import unittest
 from contextlib import contextmanager, redirect_stderr
-from io import StringIO
+from io import BytesIO, StringIO
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -442,6 +442,42 @@ class DaemonTest(unittest.TestCase):
         self.assertEqual(daemon.stats.latency, [])
         self.assertEqual(daemon.stats.held, [])
         replacement.close.assert_not_called()
+
+    def test_capture_provenance_is_matched_to_ack_once_without_changing_wire_video(self):
+        args = td.build_parser().parse_args(["--no-input"])
+        with patch.object(td.Gio, "bus_get_sync", return_value=Mock()), \
+                patch.object(td, "Scrubber"):
+            daemon = td.Daemon(args)
+        daemon._load_sprite = Mock(return_value=None)
+        daemon.on_video_ack = Mock()
+        records = [(201, 99), (202, 0), (203, 101)]
+        frames = [td.pack_msg("V", struct.pack("<QIBQ", ts, 5, 1, origin) + b"annex-b")
+                  for ts, origin in records]
+        acks = iter([203, 202, 201, 203, 101, 200])
+        daemon.capture_times[200] = 150
+        capture = td.Capture(daemon.bus, args, 2560, 1600, daemon.layout,
+                             daemon.on_record, Mock(), codec="h264")
+        capture.proc = Mock(stdout=BytesIO(b"".join(frames)))
+        capture.proc.wait.return_value = 0
+        daemon.capture = capture
+
+        def read(conn):
+            if conn.settimeout.call_count == 1:
+                return "H", hello()
+            if capture.proc.stdout.tell() == 0:
+                capture._pump()
+            ts = next(acks, None)
+            if ts is None:
+                raise ConnectionError
+            return "A", struct.pack("<QI", ts, 0)
+
+        client = Mock()
+        with patch.object(td, "read_msg", side_effect=read), patch.object(td.threading, "Timer"):
+            daemon.handle_client(client)
+        self.assertEqual([call.args[0] for call in client.sendall.call_args_list[1:]], [
+            td.pack_msg("V", struct.pack("<QIB", ts, 5, 1) + b"annex-b") for ts, _ in records
+        ])
+        self.assertEqual([call.args[0] for call in daemon.on_video_ack.call_args_list], [101, 0, 99, 0, 0, 0])
 
     def test_idle_refinement_resumes_only_after_new_motion(self):
         daemon = td.Daemon.__new__(td.Daemon)
