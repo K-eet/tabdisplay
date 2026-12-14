@@ -88,4 +88,7 @@ The daemon listens on `127.0.0.1` only; the stream is unauthenticated.
 
 ## License
 
-MIT, see [LICENSE](LICENSE).
+Tabdisplay's own code is licensed under the MIT License; see [LICENSE](LICENSE).
+The bundled Gradle wrapper (`android/gradlew`, `android/gradlew.bat`, and
+`android/gradle/wrapper/gradle-wrapper.jar`) retains its Apache-2.0 license
+and existing notices.
