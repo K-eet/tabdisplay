@@ -164,6 +164,22 @@ class ReportTest(unittest.TestCase):
 
 
 class HardwareHelpersTest(unittest.TestCase):
+    def test_daemon_uses_layout_file_inside_check_artifacts(self):
+        with TemporaryDirectory() as root:
+            directory = Path(root)
+            runner = Mock()
+            runner.process.return_value = nullcontext(Mock(returncode=0))
+            ctx = hw.CheckSession(hw.CHECKS[0], directory, "tablet", runner, None, None)
+            with patch.object(ctx, "wait"):
+                with ctx.daemon(local=True, trace="shutdown"):
+                    pass
+                self.assertEqual(runner.process.call_args.args[0][-2:],
+                                 ["--layout-file", str(directory / "layout.json")])
+                with ctx.daemon(layout_name="layout-hotplug.json"):
+                    pass
+                self.assertEqual(runner.process.call_args.args[0][-2:],
+                                 ["--layout-file", str(directory / "layout-hotplug.json")])
+
     def test_charger_expects_activity_exit_with_diagnostics(self):
         with TemporaryDirectory() as root:
             log = Path(root) / "daemon.log"

@@ -301,14 +301,15 @@ class CheckSession:
         self.screenshots.append(str(path.relative_to(self.directory.parent)))
 
     @contextmanager
-    def daemon(self, name="daemon", *options, local=False, trace=""):
+    def daemon(self, name="daemon", *options, local=False, trace="", layout_name="layout.json"):
         if not local:
             self.tablet()
         command = ([PYTHON, str(Path(__file__).resolve()), "_trace_daemon", trace, str(self.directory)]
                    if trace else [PYTHON, "host/tabdisplayd.py"])
         command += ["--no-adb", "--no-input"] if local else ["--serial", self.serial]
         log = self.directory / f"{name}.log"
-        with self.runner.process([*command, *options], log) as proc:
+        layout = self.directory / layout_name
+        with self.runner.process([*command, *options, "--layout-file", str(layout)], log) as proc:
             self.wait(log, "listening on 127.0.0.1:7070", process=proc)
             yield log
         if proc.returncode:
@@ -645,9 +646,8 @@ def layout_matches(saved, applied):
 
 
 def check_hotplug(ctx):
-    config = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
-    path = config / "tabdisplay" / "layout.json"
-    with ctx.daemon() as log:
+    path = ctx.directory / "layout-hotplug.json"
+    with ctx.daemon(layout_name=path.name) as log:
         wait_stream(ctx, log)
         offset = len(read_log(log))
         ctx.ready("In Settings → Displays, move the virtual monitor to a different position and apply.")
@@ -656,7 +656,7 @@ def check_hotplug(ctx):
         (ctx.directory / "saved-layout.json").write_text(json.dumps(saved, indent=2) + "\n")
         offset = tablet_hotplug(ctx, log)
         applied = ctx.wait(log, r"layout applied: (\[.*\])", offset)
-        require(layout_matches(saved, ast.literal_eval(applied[1])), "Restored layout differs from layout.json")
+        require(layout_matches(saved, ast.literal_eval(applied[1])), f"Restored layout differs from {path.name}")
     return "Unplug removed the monitor; reconnect restored the saved position and scale."
 
 
