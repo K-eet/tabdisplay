@@ -910,7 +910,7 @@ def check_motion(ctx):
         samples = motion_samples(read_log(log), start, end)
     ctx.measurements.update(benchmark_measurements(samples))
     ctx.measurements["complete_windows"] = len(samples)
-    require(samples, "No complete motion stats windows were recorded")
+    require(len(samples) >= 2, f"Expected at least two complete motion stats windows; recorded {len(samples)}")
     summary = ("Worst complete 5 s windows: {fps:.1f} fps, {p50_ms:.1f} ms p50, "
                "{p95_ms:.1f} ms p95, {max_ms:.1f} ms max.").format(**ctx.measurements)
     require(meets_baseline(ctx.measurements), summary + " Baseline: 60.0 fps, p50 ≤ 41.0 ms, p95 ≤ 57.0 ms.")

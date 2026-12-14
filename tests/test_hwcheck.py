@@ -92,6 +92,21 @@ class StatsTest(unittest.TestCase):
         self.assertFalse(hw.meets_baseline(hw.benchmark_measurements([])))
         self.assertEqual(hw.benchmark_measurements([reference])["max_ms"], 62.1)
 
+    def test_motion_check_requires_two_complete_windows(self):
+        reference, = hw.parse_stats(STAT)
+        for count in (0, 1, 2):
+            with self.subTest(count=count), patch.object(hw, "motion"), patch.object(hw, "read_log"), \
+                    patch.object(hw, "motion_samples", return_value=[reference] * count):
+                ctx = Mock(spec=hw.CheckSession)
+                ctx.daemon.return_value = nullcontext(Path("daemon.log"))
+                ctx.measurements = {}
+                if count < 2:
+                    with self.assertRaisesRegex(OSError, f"at least two .* recorded {count}"):
+                        hw.check_motion(ctx)
+                else:
+                    self.assertIn("60.0 fps", hw.check_motion(ctx))
+                self.assertEqual(ctx.measurements["complete_windows"], count)
+
 
 class ReportTest(unittest.TestCase):
     def test_report_round_trip_and_atomic_overwrite(self):
