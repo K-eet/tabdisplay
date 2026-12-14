@@ -47,7 +47,8 @@ from gi.repository import Gio, GLib
 import inputdev
 from scrub import Scrubber
 
-VERSION = 4
+VERSION = 5
+MAX_MSG = 8 << 20
 HERE = os.path.dirname(os.path.abspath(__file__))
 APP = "com.tabdisplay"
 ACTIVITY = APP + "/.DisplayActivity"
@@ -73,7 +74,7 @@ def recv_exact(sock, n):
 def read_msg(sock):
     head = recv_exact(sock, 5)
     kind, length = chr(head[0]), struct.unpack("<I", head[1:])[0]
-    if length > 64 << 20:
+    if length > MAX_MSG:
         raise ConnectionError("oversized message")
     return kind, recv_exact(sock, length) if length else b""
 
@@ -292,6 +293,7 @@ class Capture:
                                   Gio.DBusCallFlags.NONE, 5000, None)
 
     def start(self):
+        self.layout.settled = False
         (self.session,) = self._call(
             "/org/gnome/Mutter/ScreenCast", SC, "CreateSession",
             GLib.Variant("(a{sv})", ({},)), "(o)")
@@ -597,7 +599,7 @@ class Daemon:
                 record = fh.read()
         except OSError:
             return None
-        if (len(record) > 21 and record[:1] == b"S" and
+        if (21 < len(record) <= MAX_MSG + 5 and record[:1] == b"S" and
                 struct.unpack_from("<I", record, 1)[0] == len(record) - 5):
             return record
         return None
@@ -980,7 +982,7 @@ def main():
     args = build_parser().parse_args()
     logging.basicConfig(level=logging.INFO,
                         format="%(asctime)s %(levelname)-5s %(message)s")
-    daemon = Daemon(args)
+    daemon = Daemon(args, record_limit=MAX_MSG)
     for target in (daemon.serve, daemon.stats_loop, daemon.idle_loop):
         threading.Thread(target=target, daemon=True).start()
     if not args.no_adb:
