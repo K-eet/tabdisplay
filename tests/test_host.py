@@ -8,6 +8,7 @@ import threading
 import unittest
 from contextlib import redirect_stderr
 from io import StringIO
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -159,6 +160,40 @@ class LayoutKeyTest(unittest.TestCase):
             self.assertFalse(layout.wait_and_apply())
         self.assertTrue(layout.restore_pending)
         self.assertFalse(layout.settled)
+
+    def test_deferred_restore_keeps_saved_layout_after_stale_serial(self):
+        bus = Mock()
+        stale = td.Gio.DBusError.new_for_dbus_error(
+            "org.freedesktop.DBus.Error.AccessDenied",
+            "The requested configuration is based on stale information")
+        bus.call_sync.side_effect = [stale, None]
+        with TemporaryDirectory() as work:
+            layout = td.Layout(bus, os.path.join(work, "layout.json"), 1.75)
+            saved = {"": {"scale": 1.0, "pos": {"virtual": [120, 60]}}}
+            layout._save(saved)
+            spec = ("Meta-0", "vendor", "product", "serial")
+            mode = ("mode", 1280, 800, 60, 1.0, [1.0, 2.0], {"is-current": True})
+            logical = self.logical("Meta-0")
+            incomplete = (1, [(spec, [], {})], logical, {})
+            monitors = [(spec, [mode], {})]
+            layout._state = Mock(side_effect=[
+                incomplete, (2, monitors, logical, {}),
+                (3, monitors, logical, {}), (3, monitors, logical, {}),
+            ])
+            with patch.object(td.time, "monotonic", side_effect=[0, 0, 6]), \
+                    patch.object(td.time, "sleep"), self.assertLogs(td.log, "WARNING"):
+                self.assertFalse(layout.wait_and_apply())
+            with self.assertLogs(td.log, "WARNING"):
+                layout.remember()
+            self.assertTrue(layout.restore_pending)
+            self.assertEqual(layout._load(), saved)
+
+            layout.remember()
+            self.assertTrue(layout.settled)
+            self.assertFalse(layout.restore_pending)
+            request = bus.call_sync.call_args.args[4].unpack()
+            self.assertEqual(request[0], 3)
+            self.assertEqual(request[2][0][:3], (120, 60, 1.0))
 
 
 class DaemonTest(unittest.TestCase):

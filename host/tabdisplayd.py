@@ -216,7 +216,7 @@ class Layout:
                      [(lm[5][0][0], lm[0], lm[1], round(lm[2], 3)) for lm in out])
         except GLib.Error as exc:
             log.warning("could not apply layout (%s)", exc.message)
-            if saved:
+            if saved and exc.matches(Gio.dbus_error_quark(), Gio.DBusError.INVALID_ARGS):
                 # A stale arrangement (e.g. overlapping) must not block the
                 # scale from being applied next time.
                 data = self._load()
