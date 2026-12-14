@@ -163,8 +163,8 @@ class Layout:
         while time.monotonic() < deadline:
             serial, monitors, logical, _ = self._state()
             if any(self._virtual(m[0]) for lm in logical for m in lm[5]):
-                self._apply(serial, monitors, logical)
-                return True
+                if self._apply(serial, monitors, logical):
+                    return True
             time.sleep(0.1)
         log.warning("virtual monitor did not appear in the layout")
         return False
@@ -178,6 +178,8 @@ class Layout:
         saved = self._load().get(self._key(logical))
         out = []
         for x, y, scale, transform, primary, mons, _props in logical:
+            if any(m[0] not in modes for m in mons):
+                return False
             conn = mons[0][0]
             if self._virtual(conn):
                 want = saved["scale"] if saved else self.default_scale
@@ -209,6 +211,7 @@ class Layout:
         finally:
             self.applying = False
             self.settled = True
+        return True
         self.refresh_rect()
 
     def _save(self, data):
@@ -421,6 +424,7 @@ class Daemon:
     # from the encoder, which makes tdcap drop frames *before* encoding:
     # a slow link costs frame rate, never latency.
     MAX_IN_FLIGHT = 4
+    SEND_TIMEOUT = 2    # seconds without progress on a socket write
     LINGER = 3.0        # keep the monitor this long after a client drops
 
     def __init__(self, args):
@@ -453,16 +457,21 @@ class Daemon:
 
     def on_record(self, head, body):
         kind = head[:1]
+        record = head + body
+        with self.ack_cond:
+            if kind == b"S":
+                self.sprite = record
+            elif kind == b"P":
+                self.pointer = record
+            client = self.client
         if kind == b"S":
-            self.sprite = head + body
             if len(body) > 16:
-                self._save_sprite(head + body)
+                self._save_sprite(record)
             if DEBUG:
                 log.info("sprite %s, %d bytes, %d non-transparent px",
                          struct.unpack_from("<IIii", body), len(body) - 16,
                          sum(1 for a in body[19::4] if a))
         elif kind == b"P":
-            self.pointer = head + body
             on = bool(body[8])
             if DEBUG:
                 log.info("pointer %s", struct.unpack("<iiB", body))
@@ -474,16 +483,13 @@ class Daemon:
                 rect = self.layout.virtual_rect
                 if rect:
                     self.scrubber.scrub(*rect, delay=0.12)
-        client = self.client
         if client is None:
             return
         if kind == b"V":
             key = body[12] & 1
-            if not self.client_synced:
-                if not key:
-                    return
-                self.client_synced = True
             with self.ack_cond:
+                if self.client is not client or (not self.client_synced and not key):
+                    return
                 deadline = time.monotonic() + 0.5
                 while (self.sent - self.acked >= self.MAX_IN_FLIGHT
                        and self.client is client):
@@ -491,12 +497,15 @@ class Daemon:
                     if left <= 0:
                         break
                     self.ack_cond.wait(left)
+                if self.client is not client:
+                    return
+                self.client_synced = True
                 self.sent += 1
             with self.stats.lock:
                 self.stats.frames += 1
                 self.stats.bytes += len(body)
                 self.stats.encode.append(struct.unpack_from("<I", body, 8)[0])
-        self.send(client, head + body)
+        self.send(client, record)
         if kind == b"V":
             ts, spent = struct.unpack_from("<QI", body)
             with self.stats.lock:
@@ -558,6 +567,9 @@ class Daemon:
         # A small send buffer keeps queued-but-unsent video short; the
         # in-flight limit does the rest.
         conn.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 256 * 1024)
+        # Keep blocking reads for idle clients, but bound stalled writes.
+        conn.setsockopt(socket.SOL_SOCKET, socket.SO_SNDTIMEO,
+                        struct.pack("@ll", self.SEND_TIMEOUT, 0))
         try:
             conn.settimeout(5)
             kind, payload = read_msg(conn)
@@ -587,18 +599,19 @@ class Daemon:
                 conn.sendall(pack_msg("C", struct.pack(
                     "<HIIB", VERSION, width, height,
                     1 if self.args.codec == "hevc" else 0)))
-                # An empty image means "hidden" and is not worth replaying.
-                if self.sprite is None or len(self.sprite) <= 21:
-                    self.sprite = self._load_sprite()
-                for cached in (self.sprite, self.pointer):
-                    if cached:
-                        conn.sendall(cached)
                 with self.ack_cond:
+                    # An empty image means "hidden" and is not worth replaying.
+                    if self.sprite is None or len(self.sprite) <= 21:
+                        self.sprite = self._load_sprite()
+                    for cached in (self.sprite, self.pointer):
+                        if cached:
+                            conn.sendall(cached)
                     self.sent = self.acked = 0
-                self.client_synced = False
-                self.client = conn
+                    self.client_synced = False
+                    self.client = conn
+                    if self.capture is None:
+                        self.pointer = None
                 if self.capture is None:
-                    self.pointer = None
                     self.layout.settled = False
                     self.capture = Capture(self.bus, self.args, width, height,
                                            self.layout, self.on_record,
@@ -611,23 +624,24 @@ class Daemon:
                     self.capture.command("idr")
             except Exception as exc:
                 log.error("could not start the display: %s", exc)
-                self.client = None
-                conn.close()
                 self.teardown("startup failed")
+                conn.close()
                 return
 
         try:
             while True:
                 kind, payload = read_msg(conn)
                 if kind == "A" and len(payload) >= 12:
+                    with self.ack_cond:
+                        if self.client is not conn:
+                            break
+                        self.acked += 1
+                        self.ack_cond.notify_all()
                     ts, held = struct.unpack_from("<QI", payload)
                     now = time.monotonic_ns() // 1000
                     with self.stats.lock:
                         self.stats.latency.append(now - ts)
                         self.stats.held.append(held)
-                    with self.ack_cond:
-                        self.acked += 1
-                        self.ack_cond.notify_all()
                 elif kind in "FN":
                     devices = self.input
                     if devices is not None:
@@ -650,11 +664,11 @@ class Daemon:
                     pass
                 return
             log.info("tablet disconnected (%s)", why)
-            self.client = None
+            with self.ack_cond:
+                self.client = None
+                self.ack_cond.notify_all()
             if self.input is not None:
                 self.input.release_all()    # no finger left held down
-            with self.ack_cond:
-                self.ack_cond.notify_all()
             try:
                 conn.shutdown(socket.SHUT_RDWR)
             except OSError:
@@ -680,16 +694,19 @@ class Daemon:
             devices, self.input = self.input, None
             if devices is not None:
                 devices.close()
+            with self.ack_cond:
+                client, self.client = self.client, None
+                self.ack_cond.notify_all()
+            if client is not None:
+                try:
+                    client.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+                client.close()
             capture, self.capture = self.capture, None
             if capture is not None:
                 log.info("removing the virtual monitor (%s)", why)
                 capture.stop()
-            client, self.client = self.client, None
-            if client is not None:
-                try:
-                    client.close()
-                except OSError:
-                    pass
 
     # -- housekeeping -------------------------------------------------------
 
@@ -697,7 +714,8 @@ class Daemon:
         tick = 0
         while True:
             time.sleep(1)
-            client = self.client
+            with self.ack_cond:
+                client = self.client
             if client is not None:
                 self.send(client, pack_msg("T", struct.pack(
                     "<Q", time.monotonic_ns() // 1000)))
@@ -729,20 +747,24 @@ class Daemon:
             time.sleep(0.1)
             with self.ack_cond:
                 sent = self.sent
+                client = self.client
+            capture = self.capture
+            if capture is None or client is None:
+                last_frames, quiet, topped = -1, 0, 0
+                continue
             if sent != last_frames and topped == 0:
                 last_frames, quiet = sent, 0
                 continue
-            quiet += 1
-            if self.capture is None or self.client is None:
-                topped = 0
+            if quiet is None:
                 continue
+            quiet += 1
             if sent != last_frames:         # our own top-up frame arrived
                 last_frames = sent
                 if topped >= 3:
-                    topped, quiet = 0, -10**9   # done until real motion
+                    topped, quiet = 0, None   # done until real motion
                     continue
             if quiet >= 2 and topped < 3:
-                self.capture.command("refine")
+                capture.command("refine")
                 topped += 1
                 quiet = 0
 
@@ -808,11 +830,16 @@ class Adb:
             state = self._state()
             if state == "device":
                 fails = 0
-                if not up:
-                    up = self.bring_up()
-                elif self._adb("reverse", "--list").stdout.strip() == "":
-                    up = False          # adbd restarted: rules are gone
-                    continue
+                try:
+                    if not up:
+                        up = self.bring_up()
+                    else:
+                        rules = self._adb("reverse", "--list")
+                        if rules.returncode == 0 and not rules.stdout.strip():
+                            up = False  # adbd restarted: rules are gone
+                            continue
+                except (subprocess.TimeoutExpired, OSError) as exc:
+                    log.warning("could not check or set up adb reverse: %s", exc)
             else:
                 if up:
                     log.info("tablet unplugged")
@@ -827,6 +854,16 @@ class Adb:
                     subprocess.run(["adb", "kill-server"],
                                    capture_output=True)
             time.sleep(1.0 if up else 0.5)
+
+
+def parse_size(value):
+    try:
+        w, h = (int(n) for n in value.split("x"))
+        if 128 <= w <= 4096 and 128 <= h <= 4096:
+            return w, h
+    except ValueError:
+        pass
+    raise argparse.ArgumentTypeError("expected WxH with dimensions in 128..4096")
 
 
 def build_parser():
@@ -854,7 +891,7 @@ def build_parser():
     p.add_argument("--fps", type=int, default=60,
                    help="refresh rate of the virtual monitor and of the "
                         "stream; match the tablet's panel")
-    p.add_argument("--size", type=lambda v: tuple(int(n) for n in v.split("x")),
+    p.add_argument("--size", type=parse_size,
                    help="WxH of the virtual monitor instead of the tablet's "
                         "native size; the tablet scales it to fit")
     p.add_argument("--scale", type=float, default=1.75,

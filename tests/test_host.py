@@ -1,9 +1,14 @@
 """Tests for host/tabdisplayd.py that need neither a tablet nor mutter."""
+import argparse
 import os
 import socket
 import struct
+import subprocess
 import sys
+import threading
 import unittest
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "host"))
 import tabdisplayd as td  # noqa: E402
@@ -73,6 +78,103 @@ class LayoutKeyTest(unittest.TestCase):
         b = td.Layout._key(self.logical("DP-3", "eDP-1", "Meta-7"))
         self.assertEqual(a, b)
         self.assertEqual(a, "DP-3,eDP-1")
+
+    def test_incomplete_current_modes_are_not_applied(self):
+        bus = Mock()
+        layout = td.Layout(bus, None, 1.75)
+        layout._load = Mock(return_value={})
+        monitors = [(("Meta-0", "v", "p", "s"), [], {})]
+        self.assertFalse(layout._apply(1, monitors, self.logical("Meta-0")))
+        bus.call_sync.assert_not_called()
+        self.assertFalse(layout.settled)
+
+
+class DaemonTest(unittest.TestCase):
+    def test_size_override_must_match_client_dimension_limits(self):
+        self.assertEqual(td.parse_size("1280x800"), (1280, 800))
+        for value in ("1280", "1280x800x60", "0x800", "1280x4097", "xx"):
+            with self.subTest(value=value), self.assertRaises(argparse.ArgumentTypeError):
+                td.parse_size(value)
+
+    def test_frame_waiting_for_ack_is_discarded_on_reconnect(self):
+        daemon = td.Daemon.__new__(td.Daemon)
+        daemon.ack_cond = threading.Condition()
+        daemon.client, daemon.client_synced = object(), True
+        daemon.sent, daemon.acked = daemon.MAX_IN_FLIGHT, 0
+        daemon.send = Mock()
+
+        def replace_client(_timeout):
+            daemon.client, daemon.client_synced = object(), False
+            daemon.sent = daemon.acked = 0
+
+        with patch.object(daemon.ack_cond, "wait", side_effect=replace_client):
+            daemon.on_record(b"V", struct.pack("<QIB", 0, 0, 1))
+        daemon.send.assert_not_called()
+        self.assertFalse(daemon.client_synced)
+        self.assertEqual(daemon.sent, 0)
+
+    def test_unread_startup_records_time_out(self):
+        daemon = td.Daemon.__new__(td.Daemon)
+        daemon.args = SimpleNamespace(size=None, codec="h264")
+        daemon.lock = threading.RLock()
+        daemon.ack_cond = threading.Condition()
+        daemon.client = daemon.linger = daemon.capture = daemon.pointer = None
+        daemon.sprite = bytes(4 << 20)
+        daemon.SEND_TIMEOUT = 1
+        daemon.teardown = Mock()
+
+        with socket.socket() as listener, socket.socket() as peer:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen()
+            peer.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+            peer.connect(listener.getsockname())
+            conn, _ = listener.accept()
+            with conn:
+                peer.sendall(td.pack_msg("H", hello()))
+                worker = threading.Thread(target=daemon.handle_client,
+                                          args=(conn,), daemon=True)
+                worker.start()
+                worker.join(4)
+                self.assertFalse(worker.is_alive())
+        daemon.teardown.assert_called_once_with("startup failed")
+
+    def test_idle_refinement_resumes_only_after_new_motion(self):
+        daemon = td.Daemon.__new__(td.Daemon)
+        daemon.args = SimpleNamespace(rc="vbr")
+        daemon.ack_cond = threading.Condition()
+        daemon.sent, daemon.client = 0, object()
+        daemon.capture = Mock()
+
+        def ticks():
+            for tick in range(25):
+                if tick in (3, 5, 7, 21):
+                    daemon.sent += 1
+                if tick == 20:
+                    self.assertEqual(daemon.capture.command.call_count, 3)
+                yield
+            raise InterruptedError
+
+        with patch.object(td.time, "sleep", side_effect=ticks()):
+            with self.assertRaises(InterruptedError):
+                daemon.idle_loop()
+        self.assertEqual(daemon.capture.command.call_count, 4)
+
+
+class AdbTest(unittest.TestCase):
+    def test_reverse_list_timeout_does_not_stop_polling(self):
+        adb = td.Adb(None, Mock())
+        adb._state = Mock(side_effect=["device"] * 3 + [InterruptedError])
+        adb.bring_up = Mock(return_value=True)
+        adb._adb = Mock(side_effect=[
+            subprocess.TimeoutExpired("adb", 10),
+            SimpleNamespace(returncode=0, stdout="usb tcp:7070 tcp:7070"),
+        ])
+        with patch.object(td.time, "sleep"), patch.object(td.log, "warning") as warn:
+            with self.assertRaises(InterruptedError):
+                adb.loop()
+        warn.assert_called_once()
+        self.assertEqual(adb._adb.call_count, 2)
+        adb.bring_up.assert_called_once()
 
 
 class StatsTest(unittest.TestCase):
