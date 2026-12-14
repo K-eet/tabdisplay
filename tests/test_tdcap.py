@@ -24,13 +24,11 @@ class CaptureTest(unittest.TestCase):
         cls.addClassCleanup(work.cleanup)
         cls.capture = Path(work.name) / "tdcap"
         cls.checks = Path(work.name) / "checks"
-        cls.shutdown = Path(work.name) / "shutdown"
-        cls.x264 = Path(work.name) / "x264"
+        cls.stream = Path(work.name) / "stream"
         cls.missing_device = Path(work.name) / "missing-device"
         for src, out in ((ROOT / "host/tdcap.c", cls.capture),
                          (ROOT / "tests/tdcap_checks.c", cls.checks),
-                         (ROOT / "tests/tdcap_shutdown.c", cls.shutdown),
-                         (ROOT / "tests/tdcap_x264.c", cls.x264)):
+                         (ROOT / "tests/tdcap_stream.c", cls.stream)):
             subprocess.run(["cc", "-Wall", "-Wextra", "-Werror", "-o", out, src,
                             *flags, "-pthread"], check=True)
 
@@ -53,13 +51,13 @@ class CaptureTest(unittest.TestCase):
         for state in ("negotiated", "never-negotiated"):
             with self.subTest(state=state):
                 result = subprocess.run(
-                    [self.shutdown, state], input=b"", capture_output=True, timeout=5)
+                    [self.stream, state], input=b"", capture_output=True, timeout=5)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertIn(b"using x264 encoder", result.stderr)
                 self.assertNotIn(b"VAAPI unavailable", result.stderr)
 
     def test_auto_falls_back_to_x264_and_encodes_decodable_frames(self):
-        result = subprocess.run([self.x264, self.missing_device],
+        result = subprocess.run([self.stream, "stream", self.missing_device],
                                 capture_output=True, text=True, timeout=5)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("VAAPI unavailable", result.stderr)
@@ -83,3 +81,25 @@ class CaptureTest(unittest.TestCase):
             capture_output=True, text=True, timeout=5)
         self.assertEqual(result.returncode, 1)
         self.assertIn("x264 requires --codec h264", result.stderr)
+
+    def test_x264_rejects_odd_dimensions_after_encoder_selection(self):
+        for mode in ("auto", "x264"):
+            with self.subTest(mode=mode):
+                result = subprocess.run(
+                    [self.capture, "--node", "1", "--size", "129x128",
+                     "--device", self.missing_device, "--encoder", mode],
+                    capture_output=True, text=True, timeout=5)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("x264 requires even dimensions", result.stderr)
+                self.assertNotIn("x264 unavailable", result.stderr)
+                self.assertEqual("trying x264" in result.stderr, mode == "auto")
+
+    def test_x264_option_failures_name_the_option(self):
+        for mode, message in (
+                ("option-oom", "cannot set encoder option 'preset'"),
+                ("option-unknown", "unrecognized x264 encoder option 'unknown-preset'")):
+            with self.subTest(mode=mode):
+                result = subprocess.run(
+                    [self.stream, mode], capture_output=True, text=True, timeout=5)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn(message, result.stderr)

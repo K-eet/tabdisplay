@@ -246,6 +246,17 @@ static int init_graph(void)
     return err < 0 ? err : avfilter_graph_config(graph, NULL);
 }
 
+static void check_encoder_option(const char *name, int err)
+{
+    if (err < 0) die("cannot set encoder option '%s': %s", name, av_err2str(err));
+}
+
+static void set_encoder_option(AVDictionary **opts, const char *name,
+                               const char *value)
+{
+    check_encoder_option(name, av_dict_set(opts, name, value, 0));
+}
+
 static int init_encoder(const char *name)
 {
     const AVCodec *codec = avcodec_find_encoder_by_name(name);
@@ -279,21 +290,21 @@ static int init_encoder(const char *name)
 
     AVDictionary *o = NULL;
     if (software) {
-        av_dict_set(&o, "preset", "ultrafast", 0);
-        av_dict_set(&o, "tune", "zerolatency", 0);
-        av_dict_set(&o, "forced-idr", "1", 0);
-        av_dict_set(&o, "x264-params", "repeat-headers=1:annexb=1:scenecut=0", 0);
+        set_encoder_option(&o, "preset", "ultrafast");
+        set_encoder_option(&o, "tune", "zerolatency");
+        set_encoder_option(&o, "forced-idr", "1");
+        set_encoder_option(&o, "x264-params", "repeat-headers=1:annexb=1:scenecut=0");
     } else {
-        av_dict_set(&o, "async_depth", "1", 0);
-        av_dict_set(&o, "sei", "0", 0);
+        set_encoder_option(&o, "async_depth", "1");
+        set_encoder_option(&o, "sei", "0");
     }
     if (!strcmp(opt.rc, "cqp")) {
-        if (!software) av_dict_set(&o, "rc_mode", "CQP", 0);
-        av_dict_set_int(&o, "qp", opt.qp, 0);
+        if (!software) set_encoder_option(&o, "rc_mode", "CQP");
+        check_encoder_option("qp", av_dict_set_int(&o, "qp", opt.qp, 0));
     } else {
         int cbr = !strcmp(opt.rc, "cbr");
-        if (!software) av_dict_set(&o, "rc_mode", cbr ? "CBR" : "VBR", 0);
-        else if (cbr) av_dict_set(&o, "nal-hrd", "cbr", 0);
+        if (!software) set_encoder_option(&o, "rc_mode", cbr ? "CBR" : "VBR");
+        else if (cbr) set_encoder_option(&o, "nal-hrd", "cbr");
         enc->bit_rate = (int64_t)opt.bitrate_k * 1000;
         enc->rc_max_rate =
             (int64_t)(cbr ? opt.bitrate_k : opt.maxrate_k) * 1000;
@@ -301,6 +312,9 @@ static int init_encoder(const char *name)
         enc->rc_buffer_size = enc->rc_max_rate / 4;
     }
     int err = avcodec_open2(enc, codec, &o);
+    const AVDictionaryEntry *unused = av_dict_get(o, "", NULL, AV_DICT_IGNORE_SUFFIX);
+    if (software && err >= 0 && unused)
+        die("unrecognized x264 encoder option '%s'", unused->key);
     av_dict_free(&o);
     return err;
 }
@@ -339,6 +353,9 @@ static void select_encoder(void)
         fprintf(stderr, "tdcap: VAAPI unavailable on %s (%s), trying x264\n",
                 opt.device, reason);
     }
+    if (opt.width % 2 || opt.height % 2)
+        die("x264 requires even dimensions for YUV420P (got %dx%d)",
+            opt.width, opt.height);
     software = 1;
     int err = open_encoder("libx264");
     if (err < 0) avdie("x264 unavailable", err);

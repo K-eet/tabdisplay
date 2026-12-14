@@ -114,11 +114,11 @@ CFLAGS='-O2 -g -Wall -Wextra -Werror' make -C host
 (cd android && ./gradlew assembleDebug testDebugUnitTest)
 ```
 
-Host CI tests the fallback with an unavailable VAAPI device: it converts six
-synthetic frames, encodes and decodes them, and checks that a fresh decoder
-can start at a requested IDR. This checks decodability and that each frame
-produces a packet without flushing. It does not measure latency, CPU load,
-or the frame rate of a live capture.
+Host CI tests the fallback with an unavailable VAAPI device: it checks the
+shared-memory buffer request, feeds six synthetic frames through the capture
+helper, and decodes its video records to check the pixels. It also checks that
+a fresh decoder can start at a requested IDR. This does not measure latency,
+CPU load, or the frame rate of a live capture.
 
 ### Host streaming smoke test
 

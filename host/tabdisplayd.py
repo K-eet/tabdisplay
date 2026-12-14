@@ -272,6 +272,12 @@ class Layout:
 # Virtual monitor + encoder
 # ---------------------------------------------------------------------------
 
+def validate_encoder_size(encoder, size):
+    if encoder == "x264" and any(dimension % 2 for dimension in size):
+        w, h = size
+        raise ValueError(f"x264 requires even dimensions for YUV420P (got {w}x{h})")
+
+
 class Capture:
     """A mutter virtual monitor and the tdcap process encoding it."""
 
@@ -293,6 +299,7 @@ class Capture:
                                   Gio.DBusCallFlags.NONE, 5000, None)
 
     def start(self):
+        validate_encoder_size(self.args.encoder, self.size)
         self.layout.settled = False
         (self.session,) = self._call(
             "/org/gnome/Mutter/ScreenCast", SC, "CreateSession",
@@ -987,6 +994,11 @@ def main():
     args = parser.parse_args()
     if args.encoder == "x264" and args.codec != "h264":
         parser.error("--encoder x264 requires --codec h264")
+    if args.size:
+        try:
+            validate_encoder_size(args.encoder, args.size)
+        except ValueError as exc:
+            parser.error(str(exc))
     logging.basicConfig(level=logging.INFO,
                         format="%(asctime)s %(levelname)-5s %(message)s")
     daemon = Daemon(args, record_limit=MAX_MSG)

@@ -254,6 +254,13 @@ class DaemonTest(unittest.TestCase):
                     self.assertRaises(SystemExit):
                 parser.parse_args(["--size", value])
 
+    def test_forced_x264_rejects_odd_capture_size_before_mutter(self):
+        args = td.build_parser().parse_args(["--encoder", "x264"])
+        capture = td.Capture(None, args, 128, 129, None, None, None)
+        with self.assertRaisesRegex(ValueError, "x264 requires even dimensions"):
+            capture.start()
+        td.validate_encoder_size("auto", (128, 129))
+
     def test_frame_waiting_for_ack_is_discarded_on_reconnect(self):
         daemon = td.Daemon.__new__(td.Daemon)
         daemon.ack_cond = threading.Condition()
