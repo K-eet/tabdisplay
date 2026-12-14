@@ -160,6 +160,7 @@ class Layout:
                                if not Layout._virtual(m[0])))
 
     def wait_and_apply(self, timeout=5.0):
+        self.settled = False
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             serial, monitors, logical, _ = self._state()
@@ -529,6 +530,7 @@ class Daemon:
             self.client_synced = True
             self.sent += 1
             return True
+
     def send(self, client, data):
         try:
             with self.send_lock:
@@ -626,7 +628,6 @@ class Daemon:
                     if self.capture is None:
                         self.pointer = None
                 if self.capture is None:
-                    self.layout.settled = False
                     capture = Capture(self.bus, self.args, width, height,
                                       self.layout, self.on_record,
                                       self.on_capture_exit)
@@ -648,14 +649,16 @@ class Daemon:
             while True:
                 kind, payload = read_msg(conn)
                 if kind == "A" and len(payload) >= 12:
+                    with self.ack_cond:
+                        if self.client is not conn:
+                            break
+                        self.acked += 1
+                        self.ack_cond.notify_all()
                     ts, held = struct.unpack_from("<QI", payload)
                     now = time.monotonic_ns() // 1000
                     with self.stats.lock:
                         self.stats.latency.append(now - ts)
                         self.stats.held.append(held)
-                    with self.ack_cond:
-                        self.acked += 1
-                        self.ack_cond.notify_all()
                 elif kind in "FN":
                     devices = self.input
                     if devices is not None:

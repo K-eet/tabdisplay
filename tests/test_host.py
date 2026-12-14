@@ -35,6 +35,17 @@ class WireTest(unittest.TestCase):
         finally:
             b.close()
 
+    def test_oversized_length_is_rejected_before_reading_it(self):
+        a, b = socket.socketpair()
+        try:
+            a.sendall(b"V" + struct.pack("<I", (64 << 20) + 1))
+            a.shutdown(socket.SHUT_WR)
+            with self.assertRaises(ConnectionError):
+                td.read_msg(b)
+        finally:
+            a.close()
+            b.close()
+
 
 class HelloTest(unittest.TestCase):
     def test_accepts_a_current_client(self):
@@ -63,6 +74,7 @@ class LayoutKeyTest(unittest.TestCase):
         b = td.Layout._key(self.logical("DP-3", "eDP-1", "Meta-7"))
         self.assertEqual(a, b)
         self.assertEqual(a, "DP-3,eDP-1")
+
 
 class StatsTest(unittest.TestCase):
     def test_reports_nothing_without_frames_and_resets_after_reporting(self):
