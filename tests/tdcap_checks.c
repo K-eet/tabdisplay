@@ -1,0 +1,69 @@
+#define main tdcap_main
+#include "../host/tdcap.c"
+#undef main
+#include <assert.h>
+
+static void *write_record(void *data)
+{
+    (void)data;
+    emit('T', NULL, 0, NULL, 0);
+    return NULL;
+}
+
+int main(void)
+{
+    int output[2];
+    assert(pipe2(output, O_NONBLOCK) == 0);
+    assert(dup2(output[1], STDOUT_FILENO) == STDOUT_FILENO);
+    close(output[1]);
+
+    struct {
+        struct spa_meta_cursor cursor;
+        struct spa_meta_bitmap bitmap;
+        uint8_t pixels[12];
+    } sprite = {
+        .cursor.bitmap_offset = sizeof(struct spa_meta_cursor),
+        .bitmap = {
+            .format = SPA_VIDEO_FORMAT_BGRA,
+            .size = SPA_RECTANGLE(1, 2),
+            .stride = 8,
+            .offset = sizeof(struct spa_meta_bitmap),
+        },
+        .pixels = {1, 2, 3, 4, 0, 0, 0, 0, 5, 6, 7, 8},
+    };
+    struct spa_meta meta = { .size = sizeof sprite, .data = &sprite };
+    uint8_t record[29];
+    handle_bitmap(&meta, &sprite.cursor);
+    assert(read(output[0], record, sizeof record) == sizeof record);
+    assert(record[0] == 'S');
+    assert(memcmp(record + 21, (uint8_t[]){3, 2, 1, 4, 7, 6, 5, 8}, 8) == 0);
+
+    sprite.bitmap.stride = -8;
+    handle_bitmap(&meta, &sprite.cursor);
+    sprite.bitmap.stride = 12;
+    handle_bitmap(&meta, &sprite.cursor);
+    sprite.bitmap.offset = UINT32_MAX;
+    handle_bitmap(&meta, &sprite.cursor);
+    sprite.cursor.bitmap_offset = UINT32_MAX;
+    handle_bitmap(&meta, &sprite.cursor);
+    assert(read(output[0], record, sizeof record) < 0 && errno == EAGAIN);
+
+    struct spa_chunk chunk = { .size = 12 };
+    struct spa_data data = { .type = SPA_DATA_DmaBuf, .fd = 1, .chunk = &chunk };
+    struct spa_buffer video = { .datas = &data };
+    assert(!has_video(&video));
+    video.n_datas = 2;
+    assert(!has_video(&video));
+    video.n_datas = 1;
+    assert(has_video(&video));
+
+    while (write(STDOUT_FILENO, record, 1) == 1) {}
+    assert(errno == EAGAIN);
+    stop_fd = eventfd(0, 0);
+    assert(stop_fd >= 0);
+    pthread_t writer;
+    assert(pthread_create(&writer, NULL, write_record, NULL) == 0);
+    assert(eventfd_write(stop_fd, 1) == 0);
+    assert(pthread_join(writer, NULL) == 0);
+    return 0;
+}
