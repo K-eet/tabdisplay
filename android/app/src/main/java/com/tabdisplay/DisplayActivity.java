@@ -374,6 +374,14 @@ public class DisplayActivity extends Activity implements SurfaceHolder.Callback 
         }
     }
 
+    private void resizeVideoSurface(int width, int height) {
+        // The compositor scales the stream to the view; the pointer follows.
+        streamWidth = width;
+        streamHeight = height;
+        video.getHolder().setFixedSize(width, height);
+        refreshPointer();
+    }
+
     static float pointerScale(int viewSize, int streamSize) {
         return viewSize > 0 && streamSize > 0 ? (float) viewSize / streamSize : 1f;
     }
@@ -400,17 +408,17 @@ public class DisplayActivity extends Activity implements SurfaceHolder.Callback 
                 ptrSpriteChanged = false;
             }
         }
-        float sx = pointerScale(video.getWidth(), streamWidth);
-        float sy = pointerScale(video.getHeight(), streamHeight);
+        float scaleX = pointerScale(video.getWidth(), streamWidth);
+        float scaleY = pointerScale(video.getHeight(), streamHeight);
         if (sprite != null) {
             pointer.setImageBitmap(sprite);
             pointer.setPivotX(0);
             pointer.setPivotY(0);
         }
-        pointer.setScaleX(sx);
-        pointer.setScaleY(sy);
-        pointer.setTranslationX(x * sx);
-        pointer.setTranslationY(y * sy);
+        pointer.setScaleX(scaleX);
+        pointer.setScaleY(scaleY);
+        pointer.setTranslationX(x * scaleX);
+        pointer.setTranslationY(y * scaleY);
         int want = visible && status.getVisibility() != View.VISIBLE
                 ? View.VISIBLE : View.GONE;
         if (pointer.getVisibility() != want) pointer.setVisibility(want);
@@ -505,13 +513,7 @@ public class DisplayActivity extends Activity implements SurfaceHolder.Callback 
                         + (codec == 1 ? " HEVC" : " H.264"));
                 Thread owner = Thread.currentThread();
                 ui.post(() -> {
-                    if (linkThread != owner) return;
-                    // The buffer is the stream's size; if the view differs
-                    // the compositor scales, and the pointer follows.
-                    streamWidth = width;
-                    streamHeight = height;
-                    video.getHolder().setFixedSize(width, height);
-                    refreshPointer();
+                    if (linkThread == owner) resizeVideoSurface(width, height);
                 });
 
                 codecThread = new HandlerThread("codec");
