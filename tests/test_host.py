@@ -6,7 +6,7 @@ import subprocess
 import sys
 import threading
 import unittest
-from contextlib import redirect_stderr
+from contextlib import contextmanager, redirect_stderr
 from io import StringIO
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -210,9 +210,9 @@ class LayoutKeyTest(unittest.TestCase):
 
 
 class DaemonTest(unittest.TestCase):
-    def test_codec_change_restarts_capture_and_same_codec_reuses_it(self):
+    @contextmanager
+    def capture_handshake(self, args, *procs):
         bus = Mock()
-        args = td.build_parser().parse_args(["--no-input", "--codec", "hevc"])
 
         def subscribe(_sender, _iface, signal, _path, _arg, _flags, callback):
             if signal == "PipeWireStreamAdded":
@@ -224,7 +224,6 @@ class DaemonTest(unittest.TestCase):
             daemon = td.Daemon(args)
         daemon._load_sprite = Mock(return_value=None)
         daemon.layout.wait_and_apply = Mock()
-        hevc_proc, avc_proc = Mock(), Mock()
         replies = {"CreateSession": ("/session",), "RecordVirtual": ("/stream",)}
 
         def connect(mask, codec_id):
@@ -237,8 +236,14 @@ class DaemonTest(unittest.TestCase):
 
         with patch.object(td.Capture, "_call",
                           side_effect=lambda _path, _iface, method, *_: replies.get(method)), \
-                patch.object(td.subprocess, "Popen", side_effect=[hevc_proc, avc_proc]) as popen, \
+                patch.object(td.subprocess, "Popen", side_effect=procs) as popen, \
                 patch.object(td.threading, "Thread"), patch.object(td.threading, "Timer"):
+            yield daemon, connect, popen
+
+    def test_codec_change_restarts_capture_and_same_codec_reuses_it(self):
+        args = td.build_parser().parse_args(["--no-input", "--codec", "hevc"])
+        hevc_proc, avc_proc = Mock(), Mock()
+        with self.capture_handshake(args, hevc_proc, avc_proc) as (daemon, connect, popen):
             connect(3, 1)
             retired = daemon.capture
             with self.assertLogs("tabdisplay", "INFO") as logs:
@@ -259,6 +264,16 @@ class DaemonTest(unittest.TestCase):
             command = call.args[0]
             self.assertEqual(command[command.index("--codec") + 1], expected)
             self.assertEqual(command[command.index("--encoder") + 1], "auto")
+
+    def test_forced_x264_starts_h264_when_tablet_offers_both_codecs(self):
+        args = td.build_parser().parse_args(["--no-input", "--encoder", "x264"])
+        args.codec = "hevc"
+        with self.capture_handshake(args, Mock()) as (_, connect, popen):
+            connect(0x3, 0)
+        popen.assert_called_once()
+        command = popen.call_args.args[0]
+        self.assertEqual(command[command.index("--codec") + 1], "h264")
+        self.assertEqual(command[command.index("--encoder") + 1], "x264")
 
     def test_no_common_codec_does_not_replace_current_client_or_capture(self):
         args = td.build_parser().parse_args(["--no-input"])
