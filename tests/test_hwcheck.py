@@ -452,6 +452,28 @@ class ReportTest(unittest.TestCase):
                     self.assertEqual(path.read_bytes(), original)
             self.assertNotIn(("systemctl", "--user", "is-active", "tabdisplay.service"), runner.commands)
 
+    def test_resume_compares_cpu_identity_without_frequency_scaling(self):
+        lscpu = ("env", "LC_ALL=C", "lscpu")
+        baseline = b"Architecture: x86_64\nCPU(s): 8\nModel name: Example CPU\nCPU(s) scaling MHz: 20%\n"
+        spec = hw.CheckSpec(1, "probe", "test", "probe", Mock(return_value="passed"))
+        with TemporaryDirectory() as root, patch.object(hw, "CHECKS", (spec,)):
+            path = Path(root) / "report.json"
+            self.assertEqual(hw.main(["--output", str(path), "--artifacts-dir", root],
+                                     FakeRunner({lscpu: (0, baseline)}), say=lambda _: None), 0)
+            before = path.read_bytes()
+            for old, new, status, message in (
+                (b"20%", b"70%", 0, "1 passed"),
+                (b"Example CPU", b"Different CPU", 1, "cpu does not match"),
+                (b"CPU(s): 8", b"CPU(s): 4", 1, "cpu does not match"),
+            ):
+                with self.subTest(field=old):
+                    current = FakeRunner({lscpu: (0, baseline.replace(old, new))})
+                    printed = []
+                    self.assertEqual(hw.main(["--resume", str(path)], current, say=printed.append), status)
+                    self.assertIn(message, printed[-1])
+                    self.assertEqual(path.read_bytes(), before)
+            spec.run.assert_called_once()
+
     def test_resume_rejects_revision_changes_before_reusing_passes(self):
         git_head = ("git", "rev-parse", "HEAD")
         git_status = ("git", "status", "--porcelain", "--untracked-files=no")

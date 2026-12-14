@@ -569,6 +569,14 @@ def fact(runner, *args):
     return text_output(result) if result.returncode == 0 else None
 
 
+def cpu_identity(runner):
+    output = fact(runner, "env", "LC_ALL=C", "lscpu") or ""
+    fields = dict(line.split(":", 1) for line in output.splitlines() if ":" in line)
+    return "; ".join(f"{key}: {fields[key].strip()}"
+                     for key in ("Architecture", "Vendor ID", "Model name", "CPU(s)")
+                     if fields.get(key, "").strip()) or platform.machine()
+
+
 def machine_facts(runner, serial):
     try:
         os_name = platform.freedesktop_os_release().get("PRETTY_NAME", platform.system())
@@ -584,7 +592,7 @@ def machine_facts(runner, serial):
         "hostname": platform.node(),
         "os": os_name,
         "kernel": platform.release(),
-        "cpu": fact(runner, "lscpu") or platform.machine(),
+        "cpu": cpu_identity(runner),
         "gpu": gpu_facts(runner),
         "encoder_backend": [],
         "gnome_shell": fact(runner, "gnome-shell", "--version"),
