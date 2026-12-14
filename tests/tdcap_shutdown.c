@@ -99,7 +99,10 @@ static int connect_fixture(struct pw_stream *s, enum pw_direction direction, uin
                            enum pw_stream_flags flags, const struct spa_pod **params,
                            uint32_t n_params)
 {
-    (void)s; (void)direction; (void)node; (void)flags; (void)params; (void)n_params;
+    (void)s; (void)direction; (void)node;
+    assert(flags & PW_STREAM_FLAG_MAP_BUFFERS);
+    assert(n_params == 1);
+    assert(!spa_pod_find_prop(params[0], NULL, SPA_FORMAT_VIDEO_modifier));
     if (negotiated) {
         drm_dev = av_buffer_create(av_malloc(1), 1, release_device, NULL, 0);
         assert(drm_dev);
@@ -113,8 +116,9 @@ int main(int argc, char **argv)
 {
     assert(argc == 2);
     negotiated = strcmp(argv[1], "negotiated") == 0;
-    char *args[] = {argv[0], "--node", "1", "--size", "1280x800", NULL};
-    assert(tdcap_main(5, args) == 0);
+    char *args[] = {argv[0], "--node", "1", "--size", "1280x800",
+                    "--encoder", "x264", NULL};
+    assert(tdcap_main(7, args) == 0);
     assert(joined == negotiated && released == negotiated);
     assert(fcntl(stop_fd, F_GETFD) < 0 && errno == EBADF);
     return 0;

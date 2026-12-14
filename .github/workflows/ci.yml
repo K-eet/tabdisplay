@@ -20,7 +20,7 @@ jobs:
           sudo apt-get install -y build-essential pkg-config python3-gi gir1.2-glib-2.0 \
             libpipewire-0.3-dev libavcodec-dev libavfilter-dev libavutil-dev libdrm-dev
       - name: Build tdcap
-        run: make -C host
+        run: CFLAGS='-O2 -g -Wall -Wextra -Werror' make -C host
       - name: Run Python unit tests
         run: /usr/bin/python3 -m unittest discover -s tests
 

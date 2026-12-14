@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """tabdisplay host daemon.
 
-    mutter virtual monitor --dmabuf--> tdcap (VAAPI) --pipe--> this daemon
+    mutter virtual monitor --PipeWire--> tdcap --pipe--> this daemon
         --TCP over `adb reverse`--> tablet
 
 The daemon owns three things:
@@ -330,7 +330,8 @@ class Capture:
         cmd = [os.path.join(HERE, "tdcap"), "--node", str(node[0]),
                "--size", f"{w}x{h}", "--fps", str(self.args.fps),
                "--refresh", str(self.args.fps),
-               "--codec", self.args.codec, "--rc", self.args.rc,
+               "--codec", self.args.codec, "--encoder", self.args.encoder,
+               "--rc", self.args.rc,
                "--qp", str(self.args.qp),
                "--bitrate", str(self.args.bitrate),
                "--maxrate", str(self.args.maxrate)]
@@ -949,6 +950,9 @@ def build_parser():
     p.add_argument("--no-adb", action="store_true",
                    help="do not manage adb reverse / app launch")
     p.add_argument("--codec", choices=["h264", "hevc"], default="h264")
+    p.add_argument("--encoder", choices=["auto", "vaapi", "x264"],
+                   default="auto",
+                   help="auto tries VAAPI then x264 for H.264; HEVC needs VAAPI")
     p.add_argument("--cursor", choices=["overlay", "embedded"],
                    default="overlay",
                    help="overlay: the tablet draws the pointer itself, so it "
@@ -979,7 +983,10 @@ def build_parser():
 
 
 def main():
-    args = build_parser().parse_args()
+    parser = build_parser()
+    args = parser.parse_args()
+    if args.encoder == "x264" and args.codec != "h264":
+        parser.error("--encoder x264 requires --codec h264")
     logging.basicConfig(level=logging.INFO,
                         format="%(asctime)s %(levelname)-5s %(message)s")
     daemon = Daemon(args, record_limit=MAX_MSG)
