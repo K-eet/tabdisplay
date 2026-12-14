@@ -31,12 +31,15 @@ public class DecoderSelectionTest {
         var lowLatency = new DecoderSelection.Candidate("low-latency", true, true);
         List<String> attempts = new ArrayList<>();
 
-        String selected = DecoderSelection.start(List.of(software, hardware, lowLatency),
-                (candidate, tuned) -> {
-                    attempts.add(candidate.name() + ":" + tuned);
-                    if (candidate.hardware()) throw new IllegalArgumentException("configure");
-                    assertFalse(tuned);
-                    return candidate.name();
+        String selected = DecoderSelection.start(
+                DecoderSelection.remaining(List.of(software, hardware, lowLatency), Set.of()),
+                attempt -> {
+                    attempts.add(attempt.name() + ":" + attempt.tuned());
+                    if (!attempt.name().equals(software.name())) {
+                        throw new IllegalArgumentException("configure");
+                    }
+                    assertFalse(attempt.tuned());
+                    return attempt.name();
                 });
 
         assertEquals("software", selected);
@@ -48,31 +51,35 @@ public class DecoderSelectionTest {
     public void successfulPlainConfigurationKeepsTheHardwareDecoder() throws IOException {
         var software = new DecoderSelection.Candidate("software", false, false);
         var hardware = new DecoderSelection.Candidate("hardware", true, true);
-        assertEquals("hardware", DecoderSelection.start(List.of(software, hardware),
-                (candidate, tuned) -> {
-                    if (tuned) throw new IOException("tuned configuration rejected");
-                    return candidate.name();
+        assertEquals("hardware", DecoderSelection.start(
+                DecoderSelection.remaining(List.of(software, hardware), Set.of()),
+                attempt -> {
+                    if (attempt.tuned()) throw new IOException("tuned configuration rejected");
+                    return attempt.name();
                 }));
     }
 
     @Test
-    public void reconnectSkipsDecodersThatFailedBeforeTheirFirstFrame() throws IOException {
+    public void reconnectSkipsOnlyTheAttemptThatFailedBeforeItsFirstFrame() throws IOException {
         var hardware = new DecoderSelection.Candidate("hardware", true, true);
         var software = new DecoderSelection.Candidate("software", false, false);
         var candidates = List.of(hardware, software);
-        assertEquals("software", DecoderSelection.start(
-                DecoderSelection.remaining(candidates, Set.of("hardware")),
-                (candidate, tuned) -> candidate.name()));
-        var remaining = DecoderSelection.remaining(candidates, Set.of("hardware", "software"));
-        assertThrows(IOException.class, () -> DecoderSelection.start(remaining,
-                (candidate, tuned) -> candidate.name()));
+        var tuned = new DecoderSelection.Attempt("hardware", true);
+        var plain = new DecoderSelection.Attempt("hardware", false);
+        var fallback = new DecoderSelection.Attempt("software", false);
+        assertEquals(plain, DecoderSelection.start(
+                DecoderSelection.remaining(candidates, Set.of(tuned)), attempt -> attempt));
+        assertEquals(fallback, DecoderSelection.start(
+                DecoderSelection.remaining(candidates, Set.of(tuned, plain)), attempt -> attempt));
+        var remaining = DecoderSelection.remaining(candidates, Set.of(tuned, plain, fallback));
+        assertThrows(IOException.class, () -> DecoderSelection.start(remaining, attempt -> attempt));
     }
 
     @Test
     public void reportsAllStartupFailuresAndRejectsUnknownWireCodec() {
-        var software = new DecoderSelection.Candidate("software", false, false);
+        var software = new DecoderSelection.Attempt("software", false);
         IOException failure = assertThrows(IOException.class,
-                () -> DecoderSelection.start(List.of(software), (candidate, tuned) -> {
+                () -> DecoderSelection.start(List.of(software), attempt -> {
                     throw new IOException("unavailable");
                 }));
         assertEquals("unavailable", failure.getSuppressed()[0].getMessage());

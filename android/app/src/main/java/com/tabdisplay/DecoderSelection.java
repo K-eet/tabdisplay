@@ -6,6 +6,7 @@ import java.util.List;
 import java.util.Set;
 import java.util.function.Predicate;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 final class DecoderSelection {
     enum Codec {
@@ -34,8 +35,10 @@ final class DecoderSelection {
 
     record Candidate(String name, boolean hardware, boolean lowLatency) { }
 
+    record Attempt(String name, boolean tuned) { }
+
     interface Starter<T> {
-        T start(Candidate candidate, boolean tuned) throws IOException;
+        T start(Attempt attempt) throws IOException;
     }
 
     static int advertisedMask(boolean hevcFailed, Predicate<Codec> supported) {
@@ -48,29 +51,26 @@ final class DecoderSelection {
         return mask;
     }
 
-    static List<Candidate> remaining(List<Candidate> candidates, Set<String> failed) {
+    static List<Attempt> remaining(List<Candidate> candidates, Set<Attempt> failed) {
         return candidates.stream()
-                .filter(candidate -> !failed.contains(candidate.name()))
+                .sorted(Comparator.comparing(Candidate::hardware).reversed()
+                        .thenComparing(Comparator.comparing(Candidate::lowLatency).reversed()))
+                .flatMap(candidate -> {
+                    Attempt plain = new Attempt(candidate.name(), false);
+                    return candidate.hardware() || candidate.lowLatency()
+                            ? Stream.of(new Attempt(candidate.name(), true), plain)
+                            : Stream.of(plain);
+                })
+                .filter(attempt -> !failed.contains(attempt))
                 .collect(Collectors.toList());
     }
 
-    static <T> T start(List<Candidate> candidates, Starter<T> starter)
+    static <T> T start(List<Attempt> attempts, Starter<T> starter)
             throws IOException {
         IOException failure = new IOException("no decoder could start");
-        List<Candidate> ordered = candidates.stream()
-                .sorted(Comparator.comparing(Candidate::hardware).reversed()
-                        .thenComparing(Comparator.comparing(Candidate::lowLatency).reversed()))
-                .collect(Collectors.toList());
-        for (Candidate candidate : ordered) {
-            if (candidate.hardware() || candidate.lowLatency()) {
-                try {
-                    return starter.start(candidate, true);
-                } catch (IOException | RuntimeException e) {
-                    failure.addSuppressed(e);
-                }
-            }
+        for (Attempt attempt : attempts) {
             try {
-                return starter.start(candidate, false);
+                return starter.start(attempt);
             } catch (IOException | RuntimeException e) {
                 failure.addSuppressed(e);
             }

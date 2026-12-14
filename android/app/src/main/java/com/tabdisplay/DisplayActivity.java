@@ -470,7 +470,7 @@ public class DisplayActivity extends Activity implements SurfaceHolder.Callback 
 
     private final class Link implements Runnable {
         private final Surface surface;
-        private final Map<StreamConfig, Set<String>> failedDecoders = new HashMap<>();
+        private final Map<StreamConfig, Set<DecoderSelection.Attempt>> failedAttempts = new HashMap<>();
         private boolean hevcFailed;
         private String decoderError;
 
@@ -531,7 +531,8 @@ public class DisplayActivity extends Activity implements SurfaceHolder.Callback 
                 Log.i(TAG, "connected: " + width + "x" + height + " " + codec.label);
                 Thread owner = Thread.currentThread();
                 List<DecoderSelection.Candidate> candidates = decoders.candidates(codec, width, height);
-                Set<String> failed = failedDecoders.computeIfAbsent(stream, key -> new HashSet<>());
+                Set<DecoderSelection.Attempt> failed =
+                        failedAttempts.computeIfAbsent(stream, key -> new HashSet<>());
 
                 codecThread = new HandlerThread("codec");
                 codecThread.start();
@@ -539,7 +540,7 @@ public class DisplayActivity extends Activity implements SurfaceHolder.Callback 
                 StartedDecoder started;
                 try {
                     started = DecoderSelection.start(DecoderSelection.remaining(candidates, failed),
-                            (candidate, tuned) -> startDecoder(candidate, tuned,
+                            attempt -> startDecoder(attempt,
                                     decoderFormat(codec.mime, width, height), s, out, handler, owner));
                 } catch (IOException e) {
                     reportDecoderFailure(stream, e);
@@ -559,10 +560,13 @@ public class DisplayActivity extends Activity implements SurfaceHolder.Callback 
                     if (cb.rendered) {
                         if (codec == DecoderSelection.Codec.HEVC) hevcFailed = false;
                         decoderError = null;
-                    } else if (cb.error != null) {
-                        failed.add(started.name());
-                        if (DecoderSelection.remaining(candidates, failed).isEmpty()) {
-                            reportDecoderFailure(stream, cb.error);
+                    } else {
+                        MediaCodec.CodecException error = cb.error;
+                        if (error != null && !error.isTransient()) {
+                            failed.add(started.attempt());
+                            if (DecoderSelection.remaining(candidates, failed).isEmpty()) {
+                                reportDecoderFailure(stream, error);
+                            }
                         }
                     }
                 }
@@ -611,11 +615,11 @@ public class DisplayActivity extends Activity implements SurfaceHolder.Callback 
             decoderError = error;
         }
 
-        private StartedDecoder startDecoder(DecoderSelection.Candidate candidate, boolean tuned,
+        private StartedDecoder startDecoder(DecoderSelection.Attempt attempt,
                                             MediaFormat fmt, Socket s, OutputStream out,
                                             Handler handler, Thread owner) throws IOException {
-            if (tuned) tuneDecoder(fmt, candidate.name());
-            MediaCodec decoder = MediaCodec.createByCodecName(candidate.name());
+            if (attempt.tuned()) tuneDecoder(fmt, attempt.name());
+            MediaCodec decoder = MediaCodec.createByCodecName(attempt.name());
             Decoder cb = new Decoder(s, out, owner);
             try {
                 decoder.setCallback(cb, handler);   // selects async mode
@@ -629,14 +633,15 @@ public class DisplayActivity extends Activity implements SurfaceHolder.Callback 
                 }
                 throw e;
             }
-            Log.i(TAG, "decoder " + candidate.name() + (tuned ? " (tuned)" : ""));
-            return new StartedDecoder(candidate.name(), decoder, cb);
+            Log.i(TAG, "decoder " + attempt.name() + (attempt.tuned() ? " (tuned)" : ""));
+            return new StartedDecoder(attempt, decoder, cb);
         }
     }
 
     private record StreamConfig(DecoderSelection.Codec codec, int width, int height) { }
 
-    private record StartedDecoder(String name, MediaCodec codec, Decoder callback) { }
+    private record StartedDecoder(DecoderSelection.Attempt attempt, MediaCodec codec,
+                                  Decoder callback) { }
 
     /**
      * One decoder's callbacks (codec thread) plus the feeding side (link
