@@ -126,19 +126,23 @@ class DaemonTest(unittest.TestCase):
     def test_frame_waiting_for_ack_is_discarded_on_reconnect(self):
         daemon = td.Daemon.__new__(td.Daemon)
         daemon.ack_cond = threading.Condition()
+        daemon.capture = object()
+        daemon.record_limit = None
         daemon.client, daemon.client_synced = object(), True
         daemon.sent, daemon.acked = daemon.MAX_IN_FLIGHT, 0
         daemon.send = Mock()
+        daemon.stats = td.Stats()
 
         def replace_client(_timeout):
             daemon.client, daemon.client_synced = object(), False
             daemon.sent = daemon.acked = 0
 
         with patch.object(daemon.ack_cond, "wait", side_effect=replace_client):
-            daemon.on_record(b"V", struct.pack("<QIB", 0, 0, 1))
+            daemon.on_record(daemon.capture, b"V", struct.pack("<QIB", 0, 0, 1))
         daemon.send.assert_not_called()
         self.assertFalse(daemon.client_synced)
         self.assertEqual(daemon.sent, 0)
+        self.assertEqual(daemon.stats.frames, 0)
 
     def test_unread_startup_records_time_out(self):
         daemon = td.Daemon.__new__(td.Daemon)

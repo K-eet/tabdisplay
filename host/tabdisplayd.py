@@ -340,7 +340,7 @@ class Capture:
                     if not chunk:
                         raise EOFError
                     body += chunk
-                self.on_record(head, bytes(body))
+                self.on_record(self, head, bytes(body))
         except (EOFError, OSError, ValueError):
             pass
         code = self.proc.wait()
@@ -429,8 +429,9 @@ class Daemon:
     SEND_TIMEOUT = 2    # seconds without progress on a socket write
     LINGER = 3.0        # keep the monitor this long after a client drops
 
-    def __init__(self, args):
+    def __init__(self, args, record_limit=None):
         self.args = args
+        self.record_limit = record_limit
         self.bus = Gio.bus_get_sync(Gio.BusType.SESSION)
         self.layout = Layout(self.bus, args.layout_file, args.scale)
         self.lock = threading.RLock()
@@ -457,38 +458,42 @@ class Daemon:
 
     # -- records from tdcap (tdcap-out thread) ------------------------------
 
-    def on_record(self, head, body):
+    def on_record(self, source, head, body):
         kind = head[:1]
-        record = head + body
         with self.ack_cond:
+            if self.capture is not source:
+                return
+            client = self.client
+            if self.record_limit is not None and len(body) > self.record_limit:
+                if client is not None:
+                    log.warning("encoder record exceeds the wire limit")
+                    # Wake the client reader to drop this connection, without
+                    # taking the teardown lock on the capture pump.
+                    try:
+                        client.shutdown(socket.SHUT_RDWR)
+                    except OSError:
+                        pass
+                return
+            record = head + body
             if kind == b"S":
                 self.sprite = record
+                if len(body) > 16:
+                    self._save_sprite(record)
             elif kind == b"P":
                 self.pointer = record
-            client = self.client
+                self._note_pointer_crossing(bool(body[8]))
         if kind == b"S":
-            if len(body) > 16:
-                self._save_sprite(record)
             if DEBUG:
                 log.info("sprite %s, %d bytes, %d non-transparent px",
                          struct.unpack_from("<IIii", body), len(body) - 16,
                          sum(1 for a in body[19::4] if a))
         elif kind == b"P":
-            on = bool(body[8])
             if DEBUG:
                 log.info("pointer %s", struct.unpack("<iiB", body))
-            if on != self.pointer_on:
-                # Crossing onto or off the monitor is when mutter leaves
-                # a stale pointer image behind (see scrub.py). Repaint
-                # once the crossing has settled.
-                self.pointer_on = on
-                rect = self.layout.virtual_rect
-                if rect:
-                    self.scrubber.scrub(*rect, delay=0.12)
         if client is None:
             return
         if kind == b"V":
-            if not self._reserve_video_frame(client, bool(body[12] & 1)):
+            if not self._reserve_video_frame(source, client, bool(body[12] & 1)):
                 return
             with self.stats.lock:
                 self.stats.frames += 1
@@ -501,9 +506,19 @@ class Daemon:
                 self.stats.relay.append(
                     time.monotonic_ns() // 1000 - ts - spent)
 
-    def _reserve_video_frame(self, client, is_keyframe):
+    def _note_pointer_crossing(self, on):
+        if on != self.pointer_on:
+            # Crossing onto or off the monitor is when mutter leaves
+            # a stale pointer image behind (see scrub.py). Repaint
+            # once the crossing has settled.
+            self.pointer_on = on
+            rect = self.layout.virtual_rect
+            if rect:
+                self.scrubber.scrub(*rect, delay=0.12)
+
+    def _reserve_video_frame(self, source, client, is_keyframe):
         with self.ack_cond:
-            if self.client is not client:
+            if self.capture is not source or self.client is not client:
                 return False
             if not self.client_synced and not is_keyframe:
                 return False
@@ -514,7 +529,7 @@ class Daemon:
                 if left <= 0:
                     break
                 self.ack_cond.wait(left)
-            if self.client is not client:
+            if self.capture is not source or self.client is not client:
                 return False
             self.client_synced = True
             self.sent += 1
@@ -621,10 +636,12 @@ class Daemon:
                         self.pointer = None
                 if self.capture is None:
                     self.layout.settled = False
-                    self.capture = Capture(self.bus, self.args, width, height,
-                                           self.layout, self.on_record,
-                                           self.on_capture_exit)
-                    self.capture.start()
+                    capture = Capture(self.bus, self.args, width, height,
+                                      self.layout, self.on_record,
+                                      self.on_capture_exit)
+                    with self.ack_cond:
+                        self.capture = capture
+                    capture.start()
                     if not self.args.no_input:
                         self.input = inputdev.open_devices(
                             width, height, dpi, self.layout.virtual_spec)
@@ -703,7 +720,9 @@ class Daemon:
             if devices is not None:
                 devices.close()
             with self.ack_cond:
+                capture, self.capture = self.capture, None
                 client, self.client = self.client, None
+                self.pointer = None
                 self.ack_cond.notify_all()
             if client is not None:
                 try:
@@ -711,7 +730,6 @@ class Daemon:
                 except OSError:
                     pass
                 client.close()
-            capture, self.capture = self.capture, None
             if capture is not None:
                 log.info("removing the virtual monitor (%s)", why)
                 capture.stop()
