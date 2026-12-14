@@ -43,6 +43,14 @@ int main(void)
     assert(record[0] == 'S');
     assert(memcmp(record + 21, (uint8_t[]){3, 2, 1, 4, 7, 6, 5, 8}, 8) == 0);
 
+    struct spa_meta_bitmap bitmap = sprite.bitmap;
+    sprite.bitmap = (struct spa_meta_bitmap){0};
+    handle_bitmap(&meta, &sprite.cursor);
+    assert(read(output[0], record, sizeof record) == 21);
+    assert(record[0] == 'S');
+    assert(memcmp(record + 5, (uint8_t[16]){0}, 16) == 0);
+    sprite.bitmap = bitmap;
+
     sprite.bitmap.stride = -8;
     handle_bitmap(&meta, &sprite.cursor);
     sprite.bitmap.stride = 12;

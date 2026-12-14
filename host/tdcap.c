@@ -402,7 +402,10 @@ static void handle_bitmap(const struct spa_meta *meta,
     const uint8_t *data = SPA_PTROFF(meta->data, c->bitmap_offset, uint8_t);
     struct spa_meta_bitmap bm;
     memcpy(&bm, data, sizeof bm);
-    if (!spa_meta_bitmap_is_valid(&bm)) return;
+    /* Mutter uses an all-zero bitmap for an explicitly empty sprite. */
+    if (!spa_meta_bitmap_is_valid(&bm) &&
+        (bm.offset || bm.stride || bm.size.width || bm.size.height))
+        return;
     struct __attribute__((packed)) {
         uint32_t w, h;
         int32_t hx, hy;
