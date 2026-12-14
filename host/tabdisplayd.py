@@ -461,6 +461,8 @@ class Daemon:
                 return
             client = self.client
             if self.record_limit is not None and len(body) > self.record_limit:
+                if kind == b"V" and not self.client_synced and not (body[12] & 1):
+                    return
                 if client is not None:
                     log.warning("encoder record exceeds the wire limit")
                     # Wake the client reader to drop this connection, without
