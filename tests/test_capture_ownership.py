@@ -40,7 +40,7 @@ class CaptureOwnershipTest(unittest.TestCase):
             daemon.on_record(*record)
 
         retired = td.Capture(daemon.bus, daemon.args, 1280, 800, daemon.layout,
-                             dispatch, daemon.on_capture_exit)
+                             dispatch, daemon.on_capture_exit, codec="h264")
         keyframe = td.pack_msg("V", struct.pack("<QIB", 0, 0, 1))
         retired.proc = Mock(stdout=io.BytesIO(keyframe))
         daemon.capture, daemon.client = retired, Mock()
@@ -65,7 +65,7 @@ class CaptureOwnershipTest(unittest.TestCase):
 
     def test_same_capture_reconnect_requests_and_accepts_a_keyframe(self):
         daemon = self.daemon
-        source = Mock(size=(1280, 800))
+        source = Mock(size=(1280, 800), codec="h264")
         daemon.capture, daemon.client = source, Mock()
         body = struct.pack("<QIB", 0, 0, 1)
         record = td.pack_msg("V", body)

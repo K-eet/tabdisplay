@@ -60,7 +60,7 @@ class HelloTest(unittest.TestCase):
 
     def test_rejects_other_protocols_and_versions(self):
         for bad in (hello(magic=b"HTTP"), hello(version=td.VERSION - 1),
-                    hello()[:10]):
+                    hello()[:10], hello()[:-4]):
             with self.assertRaises(ConnectionError):
                 td.parse_hello(bad)
 
@@ -68,6 +68,19 @@ class HelloTest(unittest.TestCase):
         for w, h in ((0, 0), (64, 64), (8000, 1600)):
             with self.assertRaises(ConnectionError):
                 td.parse_hello(hello(width=w, height=h))
+
+    def test_codec_selection_prefers_requested_codec_and_falls_back(self):
+        for requested, mask, expected in (
+                ("h264", 3, "h264"), ("hevc", 3, "hevc"),
+                ("h264", 2, "hevc"), ("hevc", 1, "h264")):
+            with self.subTest(requested=requested, mask=mask):
+                self.assertEqual(td.select_codec(requested, mask), expected)
+
+    def test_codec_selection_rejects_zero_or_unknown_only_mask(self):
+        for mask in (0, 4):
+            with self.subTest(mask=mask), self.assertRaisesRegex(
+                    ConnectionError, "no common video codec"):
+                td.select_codec("h264", mask)
 
 
 class LayoutKeyTest(unittest.TestCase):
@@ -197,6 +210,83 @@ class LayoutKeyTest(unittest.TestCase):
 
 
 class DaemonTest(unittest.TestCase):
+    def test_codec_change_restarts_capture_and_same_codec_reuses_it(self):
+        bus = Mock()
+        args = td.build_parser().parse_args(["--no-input", "--codec", "hevc"])
+
+        def subscribe(_sender, _iface, signal, _path, _arg, _flags, callback):
+            if signal == "PipeWireStreamAdded":
+                callback(None, None, None, None, None, (42,))
+
+        bus.signal_subscribe.side_effect = subscribe
+        with patch.object(td.Gio, "bus_get_sync", return_value=bus), \
+                patch.object(td, "Scrubber"):
+            daemon = td.Daemon(args)
+        daemon._load_sprite = Mock(return_value=None)
+        daemon.layout.wait_and_apply = Mock()
+        hevc_proc, avc_proc = Mock(), Mock()
+        replies = {"CreateSession": ("/session",), "RecordVirtual": ("/stream",)}
+
+        def connect(mask, codec_id):
+            conn = Mock()
+            with patch.object(td, "read_msg", side_effect=[("H", hello(codecs=mask)),
+                                                           ConnectionError]):
+                daemon.handle_client(conn)
+            conn.sendall.assert_called_once_with(td.pack_msg(
+                "C", struct.pack("<HIIB", td.VERSION, 2560, 1600, codec_id)))
+
+        with patch.object(td.Capture, "_call",
+                          side_effect=lambda _path, _iface, method, *_: replies.get(method)), \
+                patch.object(td.subprocess, "Popen", side_effect=[hevc_proc, avc_proc]) as popen, \
+                patch.object(td.threading, "Thread"), patch.object(td.threading, "Timer"):
+            connect(3, 1)
+            retired = daemon.capture
+            connect(1, 0)
+            self.assertTrue(retired.stopped)
+            hevc_proc.stdin.close.assert_called_once()
+            active = daemon.capture
+            self.assertIsNot(active, retired)
+            connect(1, 0)
+            self.assertIs(daemon.capture, active)
+            avc_proc.stdin.write.assert_called_once_with(b"idr\n")
+        self.assertEqual(popen.call_count, 2)
+        for call, expected in zip(popen.call_args_list, ("hevc", "h264")):
+            command = call.args[0]
+            self.assertEqual(command[command.index("--codec") + 1], expected)
+            self.assertEqual(command[command.index("--encoder") + 1], "auto")
+
+    def test_no_common_codec_does_not_replace_current_client_or_capture(self):
+        args = td.build_parser().parse_args(["--no-input"])
+        with patch.object(td.Gio, "bus_get_sync", return_value=Mock()), \
+                patch.object(td, "Scrubber"):
+            daemon = td.Daemon(args)
+        active, capture, rejected = Mock(), Mock(), Mock()
+        daemon.client, daemon.capture = active, capture
+        with patch.object(td, "read_msg", return_value=("H", hello(codecs=0))), \
+                self.assertLogs(td.log, "WARNING") as logs:
+            daemon.handle_client(rejected)
+        self.assertIn("rejected connection: no common video codec", logs.output[0])
+        rejected.close.assert_called_once()
+        rejected.sendall.assert_not_called()
+        active.close.assert_not_called()
+        capture.stop.assert_not_called()
+        self.assertIs(daemon.client, active)
+        self.assertIs(daemon.capture, capture)
+
+    def test_forced_x264_rejects_hevc_only_tablet(self):
+        args = td.build_parser().parse_args(["--no-input", "--encoder", "x264"])
+        with patch.object(td.Gio, "bus_get_sync", return_value=Mock()), \
+                patch.object(td, "Scrubber"):
+            daemon = td.Daemon(args)
+        conn = Mock()
+        with patch.object(td, "read_msg", return_value=("H", hello(codecs=2))), \
+                self.assertLogs(td.log, "WARNING") as logs:
+            daemon.handle_client(conn)
+        self.assertIn("no common video codec (tablet mask 0x2; x264: h264)", logs.output[0])
+        conn.close.assert_called_once()
+        conn.sendall.assert_not_called()
+        self.assertIsNone(daemon.capture)
+
     def test_monitor_notification_only_opens_input_for_the_active_capture(self):
         spec = ("Meta-0", "vendor", "product", "serial")
         mode = ("mode", 2560, 1600, 60, 1.0, [1.0, 2.0], {"is-current": True})
@@ -256,7 +346,7 @@ class DaemonTest(unittest.TestCase):
 
     def test_forced_x264_rejects_odd_capture_size_before_mutter(self):
         args = td.build_parser().parse_args(["--encoder", "x264"])
-        capture = td.Capture(None, args, 128, 129, None, None, None)
+        capture = td.Capture(None, args, 128, 129, None, None, None, codec="h264")
         with self.assertRaisesRegex(ValueError, "x264 requires even dimensions"):
             capture.start()
         td.validate_encoder_size("auto", (128, 129))
@@ -284,7 +374,7 @@ class DaemonTest(unittest.TestCase):
 
     def test_unread_startup_records_time_out(self):
         daemon = td.Daemon.__new__(td.Daemon)
-        daemon.args = SimpleNamespace(size=None, codec="h264")
+        daemon.args = SimpleNamespace(size=None, codec="h264", encoder="auto")
         daemon.lock = threading.RLock()
         daemon.ack_cond = threading.Condition()
         daemon.client = daemon.linger = daemon.capture = daemon.pointer = None
@@ -313,7 +403,7 @@ class DaemonTest(unittest.TestCase):
                 patch.object(td, "Scrubber"):
             daemon = td.Daemon(args)
         old, replacement = Mock(), Mock()
-        daemon.capture = Mock(size=(2560, 1600))
+        daemon.capture = Mock(size=(2560, 1600), codec="h264")
         daemon._load_sprite = Mock(return_value=None)
 
         def read(_conn):

@@ -18,6 +18,7 @@ Wire protocol, both directions: [u8 type][u32 LE length][payload].
 
   tablet -> host
     'H'  "TABD", u16 version, u32 width, u32 height, u32 dpi, u32 codecs
+         Codec mask bits: 1 for H.264, 2 for HEVC.
     'A'  u64 capture timestamp of a frame now on screen, u32 us the tablet
          held it (arrival -> handed to the display)
     'T'  echo of a host 'T', payload unchanged
@@ -59,6 +60,7 @@ DC_PATH = "/org/gnome/Mutter/DisplayConfig"
 
 log = logging.getLogger("tabdisplay")
 DEBUG = bool(os.environ.get("TABDISPLAY_DEBUG"))
+CODEC_IDS = {"h264": 0, "hevc": 1}
 
 
 def recv_exact(sock, n):
@@ -96,6 +98,19 @@ def parse_hello(payload):
     if not valid_size(width, height):
         raise ConnectionError(f"implausible size {width}x{height}")
     return width, height, dpi, codecs
+
+
+def select_codec(preferred, mask, *, encoder="auto"):
+    if encoder == "x264":
+        if mask & (1 << CODEC_IDS["h264"]):
+            return "h264"
+        raise ConnectionError(f"no common video codec (tablet mask 0x{mask:x}; x264: h264)")
+    if mask & (1 << CODEC_IDS[preferred]):
+        return preferred
+    for codec, wire_id in CODEC_IDS.items():
+        if mask & (1 << wire_id):
+            return codec
+    raise ConnectionError(f"no common video codec (tablet mask 0x{mask:x}; host: h264, hevc)")
 
 
 # ---------------------------------------------------------------------------
@@ -281,10 +296,11 @@ def validate_encoder_size(encoder, size):
 class Capture:
     """A mutter virtual monitor and the tdcap process encoding it."""
 
-    def __init__(self, bus, args, width, height, layout, on_record, on_exit):
+    def __init__(self, bus, args, width, height, layout, on_record, on_exit, *, codec):
         self.bus = bus
         self.args = args
         self.size = (width, height)
+        self.codec = codec
         self.layout = layout
         self.on_record = on_record
         self.on_exit = on_exit
@@ -337,7 +353,7 @@ class Capture:
         cmd = [os.path.join(HERE, "tdcap"), "--node", str(node[0]),
                "--size", f"{w}x{h}", "--fps", str(self.args.fps),
                "--refresh", str(self.args.fps),
-               "--codec", self.args.codec, "--encoder", self.args.encoder,
+               "--codec", self.codec, "--encoder", self.args.encoder,
                "--rc", self.args.rc,
                "--qp", str(self.args.qp),
                "--bitrate", str(self.args.bitrate),
@@ -644,29 +660,31 @@ class Daemon:
             if kind != "H":
                 raise ConnectionError("expected hello")
             width, height, dpi, codecs = parse_hello(payload)
+            codec = select_codec(self.args.codec, codecs, encoder=self.args.encoder)
             conn.settimeout(None)
         except (OSError, ConnectionError, struct.error) as exc:
             log.warning("rejected connection: %s", exc)
             conn.close()
             return
-        log.info("tablet connected: %dx%d, %d dpi", width, height, dpi)
+        log.info("tablet connected: %dx%d, %d dpi; selected codec %s "
+                 "(requested %s, tablet mask 0x%x)",
+                 width, height, dpi, codec, self.args.codec, codecs)
         if self.args.size:
             width, height = self.args.size
-        if self.args.codec == "hevc" and not codecs & 2:
-            log.warning("tablet did not offer HEVC; it may fail to decode")
-
         with self.lock:
             if self.linger is not None:
                 self.linger.cancel()
                 self.linger = None
             if self.client is not None:
                 self.drop_client(self.client, "replaced by a new connection")
-            if self.capture is not None and self.capture.size != (width, height):
-                self.teardown("tablet size changed")
+            if self.capture is not None:
+                if self.capture.size != (width, height):
+                    self.teardown("tablet size changed")
+                elif self.capture.codec != codec:
+                    self.teardown("tablet codec changed")
             try:
                 conn.sendall(pack_msg("C", struct.pack(
-                    "<HIIB", VERSION, width, height,
-                    1 if self.args.codec == "hevc" else 0)))
+                    "<HIIB", VERSION, width, height, CODEC_IDS[codec])))
                 with self.ack_cond:
                     # An empty image means "hidden" and is not worth replaying.
                     if self.sprite is None or len(self.sprite) <= 21:
@@ -682,7 +700,7 @@ class Daemon:
                 if self.capture is None:
                     capture = Capture(self.bus, self.args, width, height,
                                       self.layout, self.on_record,
-                                      self.on_capture_exit)
+                                      self.on_capture_exit, codec=codec)
                     with self.ack_cond:
                         self.capture = capture
                     capture.start()
@@ -956,7 +974,7 @@ def build_parser():
                    help="adb serial of the tablet (default: the only device)")
     p.add_argument("--no-adb", action="store_true",
                    help="do not manage adb reverse / app launch")
-    p.add_argument("--codec", choices=["h264", "hevc"], default="h264")
+    p.add_argument("--codec", choices=CODEC_IDS, default="h264")
     p.add_argument("--encoder", choices=["auto", "vaapi", "x264"],
                    default="auto",
                    help="auto tries VAAPI then x264 for H.264; HEVC needs VAAPI")
