@@ -47,6 +47,14 @@ Android app: JDK 17 and Android SDK Platform 34 and Build-Tools 34.0.0.
 Set `JAVA_HOME` to the JDK and `ANDROID_HOME` to the SDK.
 Tablet: USB debugging on, this computer authorised.
 
+### Preflight check
+
+Before installing, report `PASS`, `WARN`, or `FAIL` for the desktop/compositor, PipeWire, VAAPI/software encoder, `adb`, and required packages. Add `--json` for machine-readable output.
+
+```sh
+/usr/bin/python3 host/preflight.py
+```
+
 ## Install
 
 With the tablet plugged in:
@@ -103,6 +111,14 @@ daemon can request an IDR when a tablet connects. The choice is made before
 PipeWire negotiates buffers; it does not switch encoders after streaming starts.
 
 ## Test
+
+### Guided hardware verification
+
+Walk through the 17 hardware-only checks, capture daemon logs, stats lines, and `adb` screenshots, and write one JSON results file. Use `--list`, `--only`, `--from`, or `--resume` to list, select, or resume checks.
+
+```sh
+/usr/bin/python3 bench/hwcheck.py
+```
 
 ### Build and unit tests
 
