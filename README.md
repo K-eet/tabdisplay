@@ -131,16 +131,21 @@ ACKs, and whether Android logged a decoder started with low-latency tuning.
 **Before running:** Connect and authorize the tablet over USB. This run stops
 `tabdisplay.service`, replaces the installed APK, and temporarily changes
 tablet display settings. Check 11 builds the host and APK and installs the APK
-before any other check, even with `--only` or `--from`. The script attempts to
+before any other check, even with `--only` or `--from`. Without an authorized
+USB tablet, only the host build and host-side checks run. The script attempts to
 restore the user service if it was running and records restoration errors.
 
 Use `--list` to see the numbered checks. Use `--resume <report.json> --only N`
-to retry a failed or skipped check on the same hardware without losing earlier
-attempts. A failed requested check exits with status 1.
+to retry a failed or skipped check on the same hardware, Git commit, and
+tracked-file dirty state without losing earlier attempts. Start a new report
+if you edit a dirty tree between runs. A failed requested check exits with status 1.
 
 The motion check measures VAAPI and x264 separately: FPS, ACKs per second,
 CPU use for `tdcap` and `tabdisplayd` (100% = one CPU core), and
-`capture_to_decoder_release_ack_ms`, which is not panel scan-out latency.
+`dequeue_to_decoder_release_ack_ms`, from the helper's frame timestamp
+(dequeue or replay) to the host receiving the decoder-release ACK. This is
+not producer capture or panel scan-out latency. The summary takes the highest
+p50, p95, and maximum across the observed windows.
 The documented 60 fps and latency baseline applies only to VAAPI; that trial
 also requires at least 59 decoder-release ACKs per second in every complete
 window, allowing for frames in flight at the window boundaries. Tablet

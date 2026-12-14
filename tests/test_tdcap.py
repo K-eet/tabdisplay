@@ -1,6 +1,7 @@
 """Capture helper checks that do not need a live PipeWire node or VAAPI."""
 import fcntl
 import os
+import runpy
 from pathlib import Path
 import shlex
 import shutil
@@ -9,6 +10,10 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from io import BytesIO, StringIO
+from unittest.mock import patch
+
+from host import capturepipe
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -16,6 +21,28 @@ PKGS = ("libpipewire-0.3", "libavcodec", "libavfilter", "libavutil", "libdrm")
 
 
 class ReadCaptureTest(unittest.TestCase):
+    def test_readcap_uses_shared_video_layout_for_dump_and_keyframe_length(self):
+        layout = struct.Struct("<QIBQ4x")
+        payload = b"annex-b"
+        body = layout.pack(1, 2, 1, 3) + payload
+        records = struct.pack("<cI", b"V", len(body)) + body
+        with tempfile.TemporaryDirectory() as root:
+            dump = Path(root) / "capture.h264"
+            stdout = StringIO()
+            with dump.open("wb") as handle, \
+                    patch("builtins.open", return_value=handle) as open_dump, \
+                    patch.dict(sys.modules, {"capturepipe": capturepipe}), \
+                    patch.object(capturepipe, "VIDEO_HEADER", layout), \
+                    patch.object(capturepipe, "read_capture_backend"), \
+                    patch.object(sys, "argv", ["readcap.py", str(dump)]), \
+                    patch.object(sys, "path", sys.path.copy()), \
+                    patch.object(sys, "stdin", type("Input", (), {"buffer": BytesIO(records)})()), \
+                    patch.object(sys, "stdout", stdout):
+                runpy.run_path(str(ROOT / "bench/readcap.py"))
+            open_dump.assert_called_once_with(str(dump), "wb")
+            self.assertEqual(dump.read_bytes(), payload)
+            self.assertEqual(stdout.getvalue(), "keyframe 7 B\n")
+
     def test_readcap_reports_truncated_media_instead_of_success(self):
         preamble = b"E\x06\x00\x00\x00" b"2:x264"
         for media, error in ((b"V", b"truncated tdcap record header"),

@@ -47,7 +47,7 @@ import time
 from gi.repository import Gio, GLib
 
 import inputdev
-from capturepipe import CAPTURE_PIPE_VERSION, read_capture_backend
+from capturepipe import CAPTURE_PIPE_VERSION, VIDEO_HEADER, read_capture_backend
 from scrub import Scrubber
 
 VERSION = 5
@@ -63,7 +63,6 @@ DC_PATH = "/org/gnome/Mutter/DisplayConfig"
 log = logging.getLogger("tabdisplay")
 DEBUG = bool(os.environ.get("TABDISPLAY_DEBUG"))
 CODEC_IDS = {"h264": 0, "hevc": 1}
-CAPTURE_VIDEO = struct.Struct("<QIBQ")
 
 
 def recv_exact(sock, n):
@@ -300,6 +299,8 @@ class Capture:
     """A mutter virtual monitor and the tdcap process encoding it."""
 
     EXIT_TIMEOUT_S = 1
+    IDR_RETRY_S = 0.05
+    IDR_TIMEOUT_S = 2
 
     def __init__(self, bus, args, width, height, layout, on_record, on_exit, *, codec):
         self.bus = bus
@@ -314,6 +315,7 @@ class Capture:
         self.proc = None
         self.stopped = False
         self._cmd_lock = threading.Lock()
+        self._pending_idr = None
         self._reap_lock = threading.Lock()
         self._reaping_in_background = False
 
@@ -404,10 +406,10 @@ class Capture:
                         raise EOFError
                     body += chunk
                 if head[:1] == b"V":
-                    if len(body) < CAPTURE_VIDEO.size:
+                    if len(body) < VIDEO_HEADER.size:
                         raise ValueError("short video record from tdcap")
-                    captured_us = CAPTURE_VIDEO.unpack_from(body)[3]
-                    video = bytes(body[:13] + body[CAPTURE_VIDEO.size:])
+                    captured_us = VIDEO_HEADER.unpack_from(body)[3]
+                    video = bytes(body[:13] + body[VIDEO_HEADER.size:])
                     self.on_record(self, b"V" + struct.pack("<I", len(video)), video,
                                    captured_us=captured_us)
                 else:
@@ -433,8 +435,15 @@ class Capture:
         except Exception:
             log.exception("tdcap output pump failed")
         finally:
-            code = self._reap_helper(kill=failed and not self.stopped)
-            out.close()
+            code = None
+            try:
+                code = self._reap_helper(kill=failed and not self.stopped)
+            except Exception:
+                log.exception("could not reap tdcap")
+            try:
+                out.close()
+            except Exception:
+                log.exception("could not close tdcap stdout")
         if not self.stopped:
             if code is not None:
                 log.warning("tdcap exited with status %s", code)
@@ -461,19 +470,57 @@ class Capture:
 
     def command(self, word):
         with self._cmd_lock:
-            try:
-                self.proc.stdin.write(word.encode() + b"\n")
-            except (OSError, ValueError, AttributeError):
-                pass
+            if self.stopped:
+                return
+            if word != "idr":
+                if self._pending_idr is None:
+                    self._write_command(word)
+                return
+            if self._pending_idr is None and not self._write_command(word):
+                ticket = self._pending_idr = object()
+                self._schedule_idr(ticket, time.monotonic() + self.IDR_TIMEOUT_S)
+
+    def _write_command(self, word):
+        try:
+            return self.proc.stdin.write(word.encode() + b"\n") is not None
+        except (OSError, ValueError, AttributeError):
+            return False
+
+    def _schedule_idr(self, ticket, deadline):
+        timer = threading.Timer(self.IDR_RETRY_S, self._retry_idr, args=(ticket, deadline))
+        timer.daemon = True
+        timer.start()
+
+    def _retry_idr(self, ticket, deadline):
+        with self._cmd_lock:
+            if self._pending_idr is not ticket:
+                return
+            if self._write_command("idr"):
+                self._pending_idr = None
+            elif time.monotonic() >= deadline:
+                self._pending_idr = None
+                log.error("tdcap did not accept a keyframe request; killing it")
+                self.proc.kill()
+            else:
+                self._schedule_idr(ticket, deadline)
+
+    def cancel_idr(self):
+        with self._cmd_lock:
+            self._pending_idr = None
 
     def stop(self):
-        self.stopped = True
+        with self._cmd_lock:
+            self.stopped = True
+            self._pending_idr = None
         if self.proc is not None:
             try:
                 self.proc.stdin.close()
             except OSError:
                 pass
-            self._reap_helper()
+            try:
+                self._reap_helper()
+            except Exception:
+                log.exception("could not reap tdcap during shutdown")
         if self.session is not None:
             try:
                 self._call(self.session, SC + ".Session", "Stop")
@@ -842,13 +889,21 @@ class Daemon:
             with self.ack_cond:
                 self.client = None
                 self.ack_cond.notify_all()
+            if self.capture is not None:
+                self.capture.cancel_idr()
             if self.input is not None:
-                self.input.release_all()    # no finger left held down
+                try:
+                    self.input.release_all()    # no finger left held down
+                except OSError:
+                    log.exception("could not release tablet input")
             try:
                 conn.shutdown(socket.SHUT_RDWR)
             except OSError:
                 pass
-            conn.close()
+            try:
+                conn.close()
+            except OSError:
+                log.exception("could not close tablet connection")
             # The app reconnects within a second after a hiccup; removing
             # the monitor at once would throw every window back to the
             # laptop for nothing.

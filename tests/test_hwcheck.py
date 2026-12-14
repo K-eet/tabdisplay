@@ -20,7 +20,12 @@ STAT = ("60.0 fps, 8.3 Mbit/s | capture->on-screen ms: p50 39.6 p95 56.9 max 62.
 
 class FakeRunner:
     def __init__(self, responses=None):
-        self.responses = responses or {}
+        self.responses = {
+            ("adb", "devices", "-l"): (0, b"tablet device usb:1-2\n"),
+            ("git", "rev-parse", "HEAD"): (0, b"revision-one"),
+            ("git", "status", "--porcelain", "--untracked-files=no"): (0, b""),
+            **(responses or {}),
+        }
         self.commands = []
 
     def command(self, *args, **kwargs):
@@ -126,7 +131,10 @@ class StatsTest(unittest.TestCase):
                 samples = [reference, *hw.parse_stats(STAT.replace(field, bad))]
                 self.assertFalse(hw.meets_baseline(hw.benchmark_measurements(samples)))
         self.assertFalse(hw.meets_baseline(hw.benchmark_measurements([])))
-        self.assertEqual(hw.benchmark_measurements([reference])[hw.ACK_LATENCY]["max"], 62.1)
+        metric = "dequeue_to_decoder_release_ack_ms"
+        faster = hw.parse_stats(STAT.replace("39.6", "29.6").replace("56.9", "46.9"))[0]
+        self.assertEqual(hw.benchmark_measurements([reference, faster])[metric],
+                         {"p50": 39.6, "p95": 56.9, "max": 62.1})
 
     def test_motion_check_requires_two_complete_windows(self):
         for count in (0, 1, 2):
@@ -309,7 +317,7 @@ class ReportTest(unittest.TestCase):
     def test_resume_rejects_different_host_gpu_or_tablet_before_running_checks(self):
         with TemporaryDirectory() as root:
             path = Path(root) / "results.json"
-            runner = FakeRunner({("adb", "devices"): (0, b"original\tdevice\n")})
+            runner = FakeRunner({("adb", "devices", "-l"): (0, b"original device usb:1-2\n")})
             baseline = hw.machine_facts(runner, "original")
             hw.RunReport(baseline, root).save(path)
             original = path.read_bytes()
@@ -321,6 +329,45 @@ class ReportTest(unittest.TestCase):
                     self.assertIn("different hardware", printed[-1])
                     self.assertEqual(path.read_bytes(), original)
             self.assertNotIn(("systemctl", "--user", "is-active", "tabdisplay.service"), runner.commands)
+
+    def test_resume_rejects_revision_changes_before_reusing_passes(self):
+        git_head = ("git", "rev-parse", "HEAD")
+        git_status = ("git", "status", "--porcelain", "--untracked-files=no")
+        spec = hw.CheckSpec(1, "probe", "test", "probe", Mock(return_value="passed"))
+        with TemporaryDirectory() as root, patch.object(hw, "CHECKS", (spec,)):
+            path = Path(root) / "report.json"
+            self.assertEqual(hw.main(["--output", str(path), "--artifacts-dir", root],
+                                     FakeRunner(), say=lambda _: None), 0)
+            original = path.read_bytes()
+            self.assertIs(json.loads(original)["machine_facts"]["git_dirty"], False)
+            for command, changed, error in ((git_head, b"revision-two", "different git commit"),
+                                             (git_status, b" M host/tdcap.c", "different git dirty state")):
+                with self.subTest(command=command):
+                    runner, printed = FakeRunner({command: (0, changed)}), []
+                    self.assertEqual(hw.main(["--resume", str(path)], runner, say=printed.append), 1)
+                    self.assertIn(error, printed[-1])
+                    self.assertEqual(path.read_bytes(), original)
+            spec.run.assert_called_once()
+
+    def test_no_tablet_commands_for_network_emulator_or_invalid_explicit_serial(self):
+        for listing, explicit in ((b"192.0.2.5:5555 device transport_id:1", []),
+                                  (b"emulator-5554 device transport_id:2", []),
+                                  (b"tablet device usb:1-2 transport_id:3", ["--serial", "unknown"]),
+                                  (b"192.0.2.5:5555 device transport_id:1", ["--serial", "192.0.2.5:5555"])):
+            with self.subTest(listing=listing, explicit=explicit), TemporaryDirectory() as root:
+                path = Path(root) / "report.json"
+                runner = FakeRunner({("adb", "devices", "-l"): (0, listing), ("make", "-C", "host"): (0, b"")})
+                host = Mock(return_value="host check passed")
+                with patch.dict(hw.os.environ, {"ADB_SERIAL": ""}), patch.object(hw, "CHECKS", (
+                    hw.CheckSpec(1, "host", "test", "host check", host),
+                    hw.CheckSpec(2, "build-install-together", "test", "install", hw.check_install),
+                )):
+                    self.assertEqual(hw.main(["--output", str(path), "--artifacts-dir", root, *explicit],
+                                             runner, say=lambda _: None), 0)
+                host.assert_called_once()
+                self.assertEqual([cmd for cmd in runner.commands if cmd[0] == "adb"], [("adb", "devices", "-l")])
+                self.assertNotIn(("./gradlew", "assembleDebug"), runner.commands)
+                self.assertIsNone(hw.RunReport.load(path).machine_facts["tablet"])
 
     def test_prerequisite_runs_before_filtered_check_and_prevents_checks_on_failure(self):
         for prerequisite_status in ("pass", "fail"):
@@ -928,10 +975,10 @@ class HardwareHelpersTest(unittest.TestCase):
         self.assertEqual(runner.commands, [active, loaded])
 
     def test_tablet_selection_requires_a_unique_authorized_device(self):
-        args = ("adb", "devices")
-        runner = FakeRunner({args: (0, b"List of devices attached\nfirst\tdevice\nsecond\tunauthorized\n")})
+        args = ("adb", "devices", "-l")
+        runner = FakeRunner({args: (0, b"List of devices attached\nfirst device usb:1-2\nsecond unauthorized usb:1-3\n")})
         self.assertEqual(hw.select_serial(runner, None), "first")
-        runner.responses[args] = (0, b"first\tdevice\nsecond\tdevice\n")
+        runner.responses[args] = (0, b"first device usb:1-2\nsecond device usb:1-3\n")
         self.assertIsNone(hw.select_serial(runner, None))
         self.assertEqual(hw.select_serial(runner, "second"), "second")
 

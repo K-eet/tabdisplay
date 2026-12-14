@@ -226,6 +226,16 @@ def check_encoder(probe: SystemProbe) -> CheckResult:
                        "Install vainfo and a VAAPI encode driver, or libavcodec with libx264 for H.264.")
 
 
+def adb_device_rows(output):
+    return {fields[0]: fields[1:] for line in output.splitlines()
+            if not line.startswith(("List of devices", "*")) and len(fields := line.split()) >= 2}
+
+
+def authorized_usb_device(row):
+    state, *transport = row
+    return state == "device" and any(field.startswith("usb:") and len(field) > 4 for field in transport)
+
+
 def check_adb(probe: SystemProbe) -> CheckResult:
     name = "ADB / tablet"
     if not probe.which("adb"):
@@ -234,8 +244,7 @@ def check_adb(probe: SystemProbe) -> CheckResult:
     if devices.returncode != 0:
         return CheckResult(name, Status.WARN, "adb installed, but adb devices failed.",
                            "Run adb devices -l to diagnose the connection. " + USB_DEBUGGING)
-    rows = {fields[0]: fields[1:] for line in devices.stdout.splitlines()
-            if not line.startswith(("List of devices", "*")) and len(fields := line.split()) >= 2}
+    rows = adb_device_rows(devices.stdout)
     selected = probe.env("ADB_SERIAL")
     if selected and rows.get(selected, [""])[0] != "device":
         return CheckResult(name, Status.WARN, "ADB_SERIAL does not select an authorized device.",
@@ -243,12 +252,13 @@ def check_adb(probe: SystemProbe) -> CheckResult:
     if not selected and len(rows) > 1:
         return CheckResult(name, Status.WARN, "adb sees multiple devices.",
                            "Set ADB_SERIAL to the tablet's authorized USB serial before running ./install.sh.")
-    state, *transport = rows[selected] if selected else next(iter(rows.values()), [""])
+    row = rows[selected] if selected else next(iter(rows.values()), [""])
+    state = row[0]
     if state != "device":
         detail = ("adb sees an unauthorized device." if state == "unauthorized"
                   else "adb is installed; no authorized device is connected.")
         return CheckResult(name, Status.WARN, detail, USB_DEBUGGING)
-    if not any(field.startswith("usb:") and len(field) > 4 for field in transport):
+    if not authorized_usb_device(row):
         return CheckResult(name, Status.WARN, "ADB authorization is present, but no USB transport was reported.",
                            "Connect the tablet by USB; install.sh and tabdisplay.service need its USB serial.")
     detail = ("ADB_SERIAL selects an authorized device over USB." if selected

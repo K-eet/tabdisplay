@@ -24,6 +24,10 @@ from pathlib import Path
 from typing import Callable
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+from host.preflight import adb_device_rows, authorized_usb_device
+
 PYTHON = "/usr/bin/python3"
 PORT = 7070
 SYNTHETIC_PORT = 7071
@@ -31,7 +35,7 @@ ADB_PORT = f"tcp:{PORT}"
 APP = "com.tabdisplay"
 ACTIVITY = APP + "/.DisplayActivity"
 RECORD_HEADER = struct.Struct("<cI")
-ACK_LATENCY = "capture_to_decoder_release_ack_ms"
+ACK_LATENCY = "dequeue_to_decoder_release_ack_ms"
 MOTION_WINDOW = "hwcheck: motion window "
 CONNECTION = "hwcheck: accepted connection "
 DECODER_ACK = "hwcheck: first decoder ACK on connection "
@@ -245,14 +249,13 @@ def text_output(result):
 
 
 def select_serial(runner, preferred):
-    if preferred:
-        return preferred
-    try:
-        result = runner.command("adb", "devices")
-    except (OSError, subprocess.TimeoutExpired):
+    listing = fact(runner, "adb", "devices", "-l")
+    if listing is None:
         return None
-    devices = [fields[0] for line in text_output(result).splitlines()
-               if len(fields := line.split()) == 2 and fields[1] == "device"]
+    devices = [serial for serial, row in adb_device_rows(listing).items()
+               if authorized_usb_device(row)]
+    if preferred:
+        return preferred if preferred in devices else None
     if len(devices) == 1:
         return devices[0]
     return None
@@ -280,6 +283,7 @@ def machine_facts(runner, serial):
         checks = json.loads(text_output(result))
     except (OSError, ValueError, subprocess.TimeoutExpired):
         checks = []
+    git_status = fact(runner, "git", "status", "--porcelain", "--untracked-files=no")
     return {
         "hostname": platform.node(),
         "os": os_name,
@@ -291,6 +295,7 @@ def machine_facts(runner, serial):
         "session_type": os.environ.get("XDG_SESSION_TYPE"),
         "git_branch": fact(runner, "git", "branch", "--show-current"),
         "git_commit": fact(runner, "git", "rev-parse", "HEAD"),
+        "git_dirty": bool(git_status) if git_status is not None else None,
         "preflight": checks,
         "preflight_summary": {s: sum(c["status"] == s for c in checks) for s in ("PASS", "WARN", "FAIL")},
         "tablet": {"serial": serial, **{key: fact(runner, *adb_args(serial, "shell", "getprop", prop))
@@ -328,6 +333,14 @@ def validate_resume(saved, current):
             continue
         if previous[key] != now[key]:
             raise ValueError(f"Cannot resume on different hardware: {key} does not match the saved report.")
+    if not saved.get("git_commit") or not current.get("git_commit"):
+        raise ValueError("Cannot verify the revision for resume: missing git commit.")
+    if saved["git_commit"] != current["git_commit"]:
+        raise ValueError("Cannot resume on a different git commit; start a new report.")
+    if type(saved.get("git_dirty")) is not bool or type(current.get("git_dirty")) is not bool:
+        raise ValueError("Cannot verify the revision for resume: missing git dirty state.")
+    if saved["git_dirty"] != current["git_dirty"]:
+        raise ValueError("Cannot resume with a different git dirty state; start a new report.")
     if not previous["tablet_serial"]:
         saved["tablet"] = current["tablet"]
 
@@ -401,7 +414,7 @@ class CheckSession:
 
     def tablet(self):
         if not self.serial:
-            raise CheckSkipped("No unique authorized tablet; attach it and resume, or pass --serial.")
+            raise CheckSkipped("No selected authorized USB tablet; attach it and resume, or pass its USB --serial.")
 
     def command(self, name, *args, cwd=ROOT, timeout=15):
         result = self.runner.command(*args, cwd=cwd, timeout=timeout)
@@ -1067,12 +1080,12 @@ def check_refinement(ctx):
 
 
 def check_install(ctx):
+    ctx.say("Running host-build; details in host-build.log.")
+    success(ctx.command("host-build", "make", "-C", "host", timeout=600), "host-build failed")
     ctx.tablet()
-    build = (("host-build", ("make", "-C", "host"), ROOT),
-             ("apk-build", ("./gradlew", "assembleDebug"), ROOT / "android"))
-    for name, args, cwd in build:
-        ctx.say(f"Running {name}; details in {name}.log.")
-        success(ctx.command(name, *args, cwd=cwd, timeout=600), f"{name} failed")
+    ctx.say("Running apk-build; details in apk-build.log.")
+    success(ctx.command("apk-build", "./gradlew", "assembleDebug", cwd=ROOT / "android", timeout=600),
+            "apk-build failed")
     apk = ROOT / "android/app/build/outputs/apk/debug/app-debug.apk"
     success(ctx.adb("apk-install", "install", "-r", str(apk), timeout=120), "APK installation failed")
     ctx.build_install_succeeded = True
@@ -1452,7 +1465,7 @@ def parse_args(argv):
     parser.add_argument("--artifacts-dir", type=Path, help="Directory for logs and screenshots")
     parser.add_argument("--only", type=check_numbers, help="Comma-separated check numbers, e.g. 1,3,17")
     parser.add_argument("--from", dest="first", type=check_number, help="Start at this check number")
-    parser.add_argument("--serial", help="ADB serial; defaults to the only authorized device")
+    parser.add_argument("--serial", help="ADB USB serial; defaults to the only authorized USB device")
     parser.add_argument("--list", action="store_true", help="List checks without running anything")
     return parser.parse_args(argv)
 
@@ -1523,8 +1536,11 @@ def main(argv=None, runner=None, ask=input, say=print):
         root = Path(report.artifacts_dir)
         root.mkdir(parents=True, exist_ok=True)
         report.save(output)
-        say("Warning: this run stops tabdisplay.service, replaces the installed APK, "
-            "and temporarily changes tablet display settings.")
+        if serial:
+            say("Warning: this run stops tabdisplay.service, replaces the installed APK, "
+                "and temporarily changes tablet display settings.")
+        else:
+            say("No selected authorized USB tablet; only host-side work can run.")
 
         def restore_error(message):
             say(message)
@@ -1541,7 +1557,8 @@ def main(argv=None, runner=None, ask=input, say=print):
                 report.record(outcome)
                 report.save(output)
                 say(f"[{outcome.status.upper()}] {outcome.detail}")
-                if spec == prerequisite and not ctx.build_install_succeeded:
+                if (spec == prerequisite and not ctx.build_install_succeeded
+                        and not (serial is None and outcome.status == "skip")):
                     say("Remaining checks did not run because the build/install prerequisite did not pass.")
                     prerequisite_failed = True
                     break

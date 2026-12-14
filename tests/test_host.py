@@ -416,21 +416,106 @@ class DaemonTest(unittest.TestCase):
                 if child.returncode is None:
                     child.kill()
 
-    def test_capture_command_drops_request_when_helper_stops_reading_stdin(self):
+    def test_capture_command_retries_idr_after_full_pipe_drains(self):
         args = td.build_parser().parse_args(["--no-input"])
         set_blocking = os.set_blocking
         with subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"],
                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0) as child:
             try:
+                timer = Mock()
                 with self.capture_handshake(args, child) as (daemon, connect, _), \
-                        patch.object(td.os, "set_blocking", wraps=set_blocking):
+                        patch.object(td.os, "set_blocking", wraps=set_blocking), \
+                        patch.object(td.threading, "Timer", timer), \
+                        open(f"/proc/self/fd/{child.stdin.fileno()}", "rb", buffering=0) as pipe:
                     connect(3, 0)
                     fd = child.stdin.fileno()
                     self.assertFalse(os.get_blocking(fd))
-                    os.write(fd, b" " * fcntl.fcntl(fd, fcntl.F_GETPIPE_SZ))
+                    size = fcntl.fcntl(fd, fcntl.F_GETPIPE_SZ)
+                    os.write(fd, b" " * size)
+                    os.set_blocking(pipe.fileno(), False)
+                    timer.reset_mock()
                     daemon.capture.command("idr")
+                    self.assertEqual(pipe.read(size), b" " * size)
+                    timer.assert_called_once()
+                    callback = timer.call_args.args[1]
+                    retry_args = timer.call_args.kwargs["args"]
+                    callback(*retry_args)
+                    self.assertEqual(pipe.read(4), b"idr\n")
+                    self.assertIsNone(daemon.capture._pending_idr)
             finally:
                 child.kill()
+
+    def test_capture_idr_retry_does_not_outlive_disconnect_and_kills_on_timeout(self):
+        capture = td.Capture(None, None, 128, 96, None, Mock(), Mock(), codec="h264")
+        capture.proc = Mock()
+        capture.proc.stdin.write.return_value = None
+        with patch.object(td.threading, "Timer") as timer:
+            capture.command("idr")
+            callback = timer.call_args.args[1]
+            ticket, _ = timer.call_args.kwargs["args"]
+            capture.cancel_idr()
+            callback(ticket, 0)
+            capture.proc.kill.assert_not_called()
+            capture.proc.stdin.write.assert_called_once_with(b"idr\n")
+            capture.command("idr")
+            ticket, _ = timer.call_args.kwargs["args"]
+            with self.assertLogs("tabdisplay", "ERROR"):
+                callback(ticket, 0)
+            capture.proc.kill.assert_called_once_with()
+
+    def test_pump_cleanup_runs_when_stdout_close_or_reap_raises(self):
+        args = td.build_parser().parse_args(["--no-input"])
+        for operation in ("stdout", "reap"):
+            with self.subTest(operation=operation), \
+                    patch.object(td.Gio, "bus_get_sync", return_value=Mock()), patch.object(td, "Scrubber"):
+                daemon = td.Daemon(args)
+                client = daemon.client = Mock()
+                capture = daemon.capture = td.Capture(
+                    None, args, 128, 96, None, daemon.on_record, daemon.on_capture_exit, codec="h264")
+                capture.session = "/session"
+                capture._call = Mock()
+                stdout = self.capture_stdout(td.pack_msg("E", b"2:x264"))
+                out = Mock(wraps=stdout)
+                capture.proc = Mock(stdout=out, **{"wait.return_value": 0})
+                if operation == "stdout":
+                    out.close.side_effect = OSError("close failed")
+                else:
+                    capture.proc.wait.side_effect = [OSError("wait failed"), 0]
+                with self.assertLogs("tabdisplay", "ERROR") as logs:
+                    capture._pump()
+                self.assertIn("could not " + ("close tdcap stdout" if operation == "stdout" else "reap tdcap"),
+                              "\n".join(logs.output))
+                out.close.assert_called_once()
+                client.close.assert_called_once()
+                capture._call.assert_called_once_with("/session", td.SC + ".Session", "Stop")
+                self.assertIsNone(daemon.capture)
+                self.assertIsNone(daemon.client)
+                self.assertIsNone(capture.session)
+
+    def test_drop_client_arms_linger_even_when_cleanup_raises(self):
+        args = td.build_parser().parse_args(["--no-input"])
+        with patch.object(td.Gio, "bus_get_sync", return_value=Mock()), patch.object(td, "Scrubber"):
+            daemon = td.Daemon(args)
+        client = daemon.client = Mock()
+        client.close.side_effect = OSError("close failed")
+        daemon.input = Mock()
+        daemon.input.release_all.side_effect = OSError("release failed")
+        daemon.capture = Mock()
+        with patch.object(td.threading, "Timer") as timer, self.assertLogs("tabdisplay", "ERROR"):
+            daemon.drop_client(client, "test")
+        daemon.capture.cancel_idr.assert_called_once_with()
+        self.assertIsNone(daemon.client)
+        timer.assert_called_once_with(daemon.LINGER, daemon._linger_expired)
+        timer.return_value.start.assert_called_once_with()
+
+    def test_devices_close_pen_even_when_touchscreen_close_raises(self):
+        devices = td.inputdev.Devices.__new__(td.inputdev.Devices)
+        devices.touch, devices.pen = Mock(), Mock()
+        devices.touch.close.side_effect = OSError("close failed")
+        with self.assertLogs("tabdisplay", "ERROR"):
+            devices.close()
+        devices.touch.close.assert_called_once_with()
+        devices.pen.close.assert_called_once_with()
 
     def test_pump_kills_helper_on_unexpected_record_callback_error(self):
         preamble = td.pack_msg("E", b"2:x264")
@@ -648,6 +733,7 @@ class DaemonTest(unittest.TestCase):
         replacement.close.assert_not_called()
 
     def test_capture_provenance_is_matched_to_ack_once_without_changing_wire_video(self):
+        self.assertIs(td.VIDEO_HEADER, capturepipe.VIDEO_HEADER)
         args = td.build_parser().parse_args(["--no-input"])
         with patch.object(td.Gio, "bus_get_sync", return_value=Mock()), \
                 patch.object(td, "Scrubber"):

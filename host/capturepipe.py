@@ -13,6 +13,7 @@ PREFIX = CAPTURE_PIPE_VERSION.encode("ascii") + b":"
 BACKENDS = {PREFIX + backend: backend for backend in (b"x264", b"vaapi")}
 BACKEND_SIZES = {len(value) for value in BACKENDS}
 HEADER = struct.Struct("<cI")
+VIDEO_HEADER = struct.Struct("<QIBQ")
 
 
 def read_capture_backend(stream):
