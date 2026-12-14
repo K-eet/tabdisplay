@@ -24,8 +24,10 @@ class CaptureTest(unittest.TestCase):
         cls.addClassCleanup(work.cleanup)
         cls.capture = Path(work.name) / "tdcap"
         cls.checks = Path(work.name) / "checks"
+        cls.shutdown = Path(work.name) / "shutdown"
         for src, out in ((ROOT / "host/tdcap.c", cls.capture),
-                         (ROOT / "tests/tdcap_checks.c", cls.checks)):
+                         (ROOT / "tests/tdcap_checks.c", cls.checks),
+                         (ROOT / "tests/tdcap_shutdown.c", cls.shutdown)):
             subprocess.run(["cc", "-Wall", "-Wextra", "-o", out, src,
                             *flags, "-pthread"], check=True)
 
@@ -43,3 +45,8 @@ class CaptureTest(unittest.TestCase):
 
     def test_cursor_bounds_video_layout_and_shutdown_wakeup(self):
         subprocess.run([self.checks], check=True, timeout=5)
+
+    def test_stdin_eof_joins_encoder_before_releasing_device(self):
+        for state in ("negotiated", "never-negotiated"):
+            with self.subTest(state=state):
+                subprocess.run([self.shutdown, state], input=b"", check=True, timeout=5)

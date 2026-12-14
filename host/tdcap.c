@@ -407,22 +407,22 @@ static void handle_bitmap(const struct spa_meta *meta,
     const uint8_t *data = SPA_PTROFF(meta->data, c->bitmap_offset, uint8_t);
     struct spa_meta_bitmap bm;
     memcpy(&bm, data, sizeof bm);
-    /* Mutter uses an all-zero bitmap for an explicitly empty sprite. */
-    if (!spa_meta_bitmap_is_valid(&bm) &&
-        (bm.offset || bm.stride || bm.size.width || bm.size.height))
-        return;
     struct __attribute__((packed)) {
         uint32_t w, h;
         int32_t hx, hy;
     } s = { bm.size.width, bm.size.height, c->hotspot.x, c->hotspot.y };
-    if (!bm.offset || !s.w || !s.h) {
-        s.w = s.h = 0;
+    int rgba_format = bm.format == SPA_VIDEO_FORMAT_RGBA ||
+                      bm.format == SPA_VIDEO_FORMAT_BGRA;
+    int valid_offset = bm.offset >= sizeof bm && bm.offset <= available;
+    /* Mutter's empty sprite has no dimensions or rows, but may name a format. */
+    if (!s.w && !s.h && !bm.stride &&
+        ((!bm.offset && !bm.format) ||
+         (rgba_format && (!bm.offset || valid_offset)))) {
         emit('S', &s, sizeof s, NULL, 0);
         return;
     }
-    if (s.w > CURSOR_MAX || s.h > CURSOR_MAX ||
-        (bm.format != SPA_VIDEO_FORMAT_RGBA && bm.format != SPA_VIDEO_FORMAT_BGRA) ||
-        bm.offset < sizeof bm || bm.offset > available)
+    if (!s.w || !s.h || s.w > CURSOR_MAX || s.h > CURSOR_MAX ||
+        !rgba_format || !valid_offset)
         return;
     size_t row_size = (size_t)s.w * 4;
     if (bm.stride < (int32_t)row_size ||

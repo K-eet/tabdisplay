@@ -49,6 +49,24 @@ int main(void)
     assert(read(output[0], record, sizeof record) == 21);
     assert(record[0] == 'S');
     assert(memcmp(record + 5, (uint8_t[16]){0}, 16) == 0);
+    sprite.bitmap.format = SPA_VIDEO_FORMAT_RGBA;
+    sprite.bitmap.offset = sizeof sprite.bitmap;
+    handle_bitmap(&meta, &sprite.cursor);
+    assert(read(output[0], record, sizeof record) == 21);
+    assert(record[0] == 'S');
+    assert(memcmp(record + 5, (uint8_t[16]){0}, 16) == 0);
+    sprite.bitmap.format = SPA_VIDEO_FORMAT_BGRx;
+    handle_bitmap(&meta, &sprite.cursor);
+    sprite.bitmap = bitmap;
+    sprite.bitmap.size.width = 0;
+    sprite.bitmap.offset = UINT32_MAX;
+    handle_bitmap(&meta, &sprite.cursor);
+    sprite.bitmap.offset = sizeof sprite.bitmap;
+    handle_bitmap(&meta, &sprite.cursor);
+    sprite.cursor.bitmap_offset = 0;
+    handle_bitmap(&meta, &sprite.cursor);
+    assert(read(output[0], record, sizeof record) < 0 && errno == EAGAIN);
+    sprite.cursor.bitmap_offset = sizeof sprite.cursor;
     sprite.bitmap = bitmap;
 
     sprite.bitmap.stride = -8;
