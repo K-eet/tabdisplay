@@ -27,11 +27,6 @@ resting on the glass is ignored while the pen is near.
 | `tests/test_host.py` | Host tests (no tablet, no compositor needed) |
 | `notes_2026-11-11.md` | Why it is built this way: measurements and mutter quirks |
 
-`daemon_v2.py`, `start.sh`, `tests/test_daemon.py`, the EDID files, `patches/`
-and `evdi-src/` are the previous evdi-based pipeline. Nothing uses them any
-more and the current app does not speak their protocol; they are kept only
-until the new pipeline has had some use.
-
 ## Requirements
 
 GNOME Shell 46 on Wayland, a GPU with VAAPI H.264 encode, PipeWire, Xwayland.
