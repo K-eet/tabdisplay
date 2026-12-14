@@ -92,8 +92,9 @@ The layout is saved to `~/.config/tabdisplay/layout.json` by default;
 `XDG_CONFIG_HOME` changes the config directory and `--layout-file` overrides
 the path.
 
-Every 5 s the daemon logs frame rate, bitrate and latency from PipeWire
-arrival to host receipt of the tablet's decoder-release acknowledgement.
+Every 5 s the daemon logs frame rate, bitrate and latency from the helper's
+frame timestamp (dequeue or replay) to host receipt of the tablet's
+decoder-release acknowledgement.
 This includes the acknowledgement's return trip, not panel scan-out.
 
 ### Encoder selection

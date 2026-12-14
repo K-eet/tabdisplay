@@ -468,6 +468,7 @@ class DaemonTest(unittest.TestCase):
         with self.capture_handshake(args, helper) as (daemon, connect, _), \
                 patch.object(td.threading, "Timer") as timer:
             connect(3, 0)
+            timer.reset_mock()
             capture = daemon.capture
             with daemon.ack_cond:
                 self.assertIsNone(daemon.client)
@@ -486,7 +487,7 @@ class DaemonTest(unittest.TestCase):
                 client.close.assert_not_called()
                 with self.assertLogs("tabdisplay", "ERROR") as logs:
                     deadline[0].args[1](*deadline[0].kwargs["args"])
-                self.assertIn("did not deliver a reconnect keyframe", "\n".join(logs.output))
+                self.assertIn("did not deliver a keyframe", "\n".join(logs.output))
                 if denied:
                     self.assertIn("PermissionError", "\n".join(logs.output))
                 client.shutdown.assert_called_once_with(td.socket.SHUT_RDWR)
@@ -522,6 +523,123 @@ class DaemonTest(unittest.TestCase):
         self.assert_reconnect_timeout_cleans_up(helper, denied=True)
         helper.stdin.write.assert_called_once_with(b"idr\n")
         helper.kill.assert_called_once_with()
+
+    def keyframe_race(self, peer):
+        args = td.build_parser().parse_args(["--no-input"])
+        with patch.object(td.Gio, "bus_get_sync", return_value=Mock()), patch.object(td, "Scrubber"):
+            daemon = td.Daemon(args)
+        daemon.capture = Mock(backend="x264")
+        daemon.client = peer
+        daemon.keyframe_timer = Mock()
+        return daemon, daemon.capture
+
+    def test_keyframe_success_is_visible_when_send_returns(self):
+        for boundary in ("sendall", "send"):
+            conn, peer = socket.socketpair()
+            with self.subTest(boundary=boundary), conn, peer:
+                peer.settimeout(1)
+                client = Mock(wraps=conn)
+                daemon, source = self.keyframe_race(client)
+                record = td.pack_msg("V", struct.pack("<QIB", 0, 0, 1))
+                owner = client if boundary == "sendall" else daemon
+                write = getattr(owner, boundary)
+
+                def send_then_expire(*args, **kwargs):
+                    result = write(*args, **kwargs)
+                    self.assertEqual(td.read_msg(peer), ("V", record[5:]))
+                    daemon._keyframe_expired(source, client)
+                    return result
+
+                with patch.object(owner, boundary, side_effect=send_then_expire):
+                    daemon.on_record(source, record[:5], record[5:])
+                self.assertIs(daemon.client, client)
+                self.assertTrue(daemon.client_synced)
+                source.stop.assert_not_called()
+
+    def test_keyframe_sent_before_expiry_claim_prevents_retirement(self):
+        conn, peer = socket.socketpair()
+        with conn, peer:
+            peer.settimeout(1)
+            daemon, source = self.keyframe_race(conn)
+            record = td.pack_msg("V", struct.pack("<QIB", 0, 0, 1))
+            teardown = daemon.teardown
+
+            def deliver_before_teardown(*args, **kwargs):
+                daemon.on_record(source, record[:5], record[5:])
+                self.assertEqual(td.read_msg(peer), ("V", record[5:]))
+                teardown(*args, **kwargs)
+
+            with patch.object(daemon, "teardown", side_effect=deliver_before_teardown) as retire:
+                daemon._keyframe_expired(source, conn)
+            retire.assert_called_once()
+            self.assertIs(daemon.client, conn)
+            self.assertTrue(daemon.client_synced)
+            source.stop.assert_not_called()
+
+    def test_expiry_during_stalled_keyframe_send_retires_capture(self):
+        conn, peer = socket.socketpair()
+        with conn, peer:
+            conn.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
+            conn.setsockopt(socket.SOL_SOCKET, socket.SO_SNDTIMEO, struct.pack("@ll", 0, 250000))
+            entered = threading.Event()
+
+            def stalled_write(data):
+                entered.set()
+                conn.sendall(data)
+
+            client = Mock(wraps=conn, sendall=stalled_write)
+            daemon, source = self.keyframe_race(client)
+            record = td.pack_msg("V", struct.pack("<QIB", 0, 0, 1) + bytes(1 << 20))
+            worker = threading.Thread(target=daemon.on_record, args=(source, record[:5], record[5:]), daemon=True)
+            with self.assertLogs("tabdisplay", "ERROR") as logs:
+                worker.start()
+                self.assertTrue(entered.wait(1))
+                daemon._keyframe_expired(source, client)
+                worker.join(2)
+                self.assertFalse(worker.is_alive())
+            self.assertIn("keyframe send failed", "\n".join(logs.output))
+            self.assertIsNone(daemon.capture)
+            self.assertIsNone(daemon.client)
+            self.assertFalse(daemon.client_synced)
+            self.assertEqual(conn.fileno(), -1)
+            source.stop.assert_called_once_with(kill=True)
+
+    def test_first_keyframe_deadline_survives_successful_encoder_handshake(self):
+        preamble = td.pack_msg("E", b"2:x264")
+        args = td.build_parser().parse_args(["--no-input"])
+        with subprocess.Popen(
+            [sys.executable, "-c", "import os, sys, time; os.write(1, bytes.fromhex(sys.argv[1])); time.sleep(60)",
+             preamble.hex()], stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0
+        ) as helper:
+            try:
+                with self.capture_handshake(args, helper) as (daemon, _, _), \
+                        patch.object(td.threading, "Timer") as timer, \
+                        patch.object(td.Daemon, "FIRST_KEYFRAME_TIMEOUT_S", 0.25):
+                    client = Mock()
+                    cleaned = False
+
+                    def read(conn):
+                        nonlocal cleaned
+                        if conn.settimeout.call_count == 1:
+                            return "H", hello()
+                        self.assertEqual(capturepipe.read_capture_backend(helper.stdout), b"x264")
+                        self.assertFalse(daemon.client_synced)
+                        timer.assert_called_once_with(0.25, daemon._keyframe_expired, args=(daemon.capture, conn))
+                        callback = timer.call_args
+                        callback.args[1](*callback.kwargs["args"])
+                        self.assertIsNone(daemon.capture)
+                        self.assertIsNone(daemon.client)
+                        cleaned = True
+                        raise ConnectionError
+
+                    with patch.object(td, "read_msg", side_effect=read), self.assertLogs("tabdisplay", "ERROR"):
+                        daemon.handle_client(client)
+                    self.assertTrue(cleaned)
+                    client.close.assert_called()
+                self.assertEqual(helper.returncode, -signal.SIGKILL)
+            finally:
+                if helper.returncode is None:
+                    helper.kill()
 
     def test_pump_cleanup_runs_when_stdout_close_or_reap_raises(self):
         args = td.build_parser().parse_args(["--no-input"])
@@ -915,7 +1033,9 @@ class StatsTest(unittest.TestCase):
         self.assertIn("| backend mixed", daemon.stats.report())
         daemon.on_record(x264, b"V", frame)
         self.assertIn("| backend x264", daemon.stats.report())
-        self.assertEqual(daemon.send.call_args_list, [unittest.mock.call(daemon.client, b"V" + frame)] * 4)
+        self.assertEqual(daemon.send.call_args_list, [
+            unittest.mock.call(daemon.client, b"V" + frame, keyframe_source=source)
+            for source in (vaapi, vaapi, x264, x264)])
 
     def test_reports_nothing_without_frames_and_resets_after_reporting(self):
         s = td.Stats()

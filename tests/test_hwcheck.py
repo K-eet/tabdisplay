@@ -223,7 +223,7 @@ class ReportTest(unittest.TestCase):
         with TemporaryDirectory() as root:
             path = Path(root) / "results.json"
             sample, = hw.parse_stats(STAT)
-            report = hw.RunReport({"os": "Ubuntu"}, "./artifacts", [
+            report = hw.RunReport(hw.machine_facts(FakeRunner(), "tablet"), "./artifacts", [
                 hw.CheckOutcome(17, "motion-benchmark", "pass", tablet_stats=[sample],
                                 screenshots=["resize.png"], measurements={"fps": 60.0})
             ])
@@ -389,6 +389,33 @@ class ReportTest(unittest.TestCase):
                     self.assertIn("Incompatible report schema; start a new report.", printed[-1])
                     self.assertEqual(runner.commands, [])
                     self.assertEqual(path.read_bytes(), original)
+
+    def test_resume_rejects_other_missing_or_malformed_report_fields(self):
+        with TemporaryDirectory() as root:
+            path = Path(root) / "report.json"
+            sample, = hw.parse_stats(STAT)
+            hw.RunReport(hw.machine_facts(FakeRunner(), "tablet"), root, [
+                hw.CheckOutcome(17, "motion-benchmark", "pass", tablet_stats=[sample])
+            ]).save(path)
+            baseline = path.read_text()
+            for bad_field in ("service_restore_errors", "artifacts_dir", "machine_facts", "outcomes", "latency"):
+                with self.subTest(bad_field=bad_field):
+                    data = json.loads(baseline)
+                    if bad_field == "service_restore_errors":
+                        del data[bad_field]
+                    elif bad_field == "artifacts_dir":
+                        data[bad_field] = 4
+                    elif bad_field == "machine_facts":
+                        del data[bad_field]["tablet"]["serial"]
+                    elif bad_field == "outcomes":
+                        data[bad_field][0]["status"] = {}
+                    else:
+                        data["outcomes"][0]["tablet_stats"][0][hw.ACK_LATENCY]["p95"] = "unknown"
+                    path.write_text(json.dumps(data))
+                    runner, printed = FakeRunner(), []
+                    self.assertEqual(hw.main(["--resume", str(path)], runner, say=printed.append), 1)
+                    self.assertIn("Incompatible report schema; start a new report.", printed[-1])
+                    self.assertEqual(runner.commands, [])
 
     def test_host_only_warns_before_stopping_user_service(self):
         service = ("systemctl", "--user")

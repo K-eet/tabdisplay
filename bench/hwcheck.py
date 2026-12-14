@@ -58,6 +58,14 @@ STATS = re.compile((
 ).format(n=NUMBER))
 
 
+def require_report_fields(data, **fields):
+    if not isinstance(data, dict):
+        raise TypeError("expected a report object")
+    for key, expected in fields.items():
+        if not isinstance(data[key], expected):
+            raise TypeError(f"invalid report field: {key}")
+
+
 @dataclass(frozen=True)
 class StatsSample:
     fps: float
@@ -87,11 +95,13 @@ class StatsSample:
 
     @classmethod
     def from_dict(cls, data):
-        data = dict(data)
-        try:
-            latency = data.pop(ACK_LATENCY if data["peer_type"] == "tablet" else "synthetic_ack_ms")
-        except KeyError as exc:
-            raise ValueError("Incompatible report schema; start a new report.") from exc
+        number = (int, float)
+        require_report_fields(data, fps=number, mbit_s=number, encode_ms=number, relay_ms=number,
+                              tablet_ms=number, link_rtt_ms=number, source=str, peer_type=str,
+                              log_path=(str, type(None)), backend=str)
+        data = data.copy()
+        latency = data.pop(ACK_LATENCY if data["peer_type"] == "tablet" else "synthetic_ack_ms")
+        require_report_fields(latency, p50=number, p95=number, max=number)
         return cls(**data, **{key + "_ms": value for key, value in latency.items()})
 
 
@@ -127,14 +137,26 @@ class RunReport:
 
     @classmethod
     def load(cls, path):
-        data = json.loads(path.read_text())
-        if "machine_facts" not in data:
-            raise ValueError("Saved report has no verifiable hardware identity; start a new run.")
-        outcomes = []
-        for item in data["outcomes"]:
-            for group in ("tablet_stats", "synthetic_stats"):
-                item[group] = [StatsSample.from_dict(sample) for sample in item[group]]
-            outcomes.append(CheckOutcome(**item))
+        try:
+            data = json.loads(path.read_text())
+            require_report_fields(data, machine_facts=dict, artifacts_dir=str, outcomes=list,
+                                  service_restore_errors=list)
+            facts = data["machine_facts"]
+            nullable = type(None)
+            require_report_fields(facts, hostname=str, gpu=dict, tablet=(dict, nullable),
+                                  git_commit=(str, nullable), git_dirty=(bool, nullable), encoder_backend=list)
+            if facts["tablet"] is not None:
+                require_report_fields(facts["tablet"], serial=str)
+            outcomes = []
+            for item in data["outcomes"]:
+                require_report_fields(item, number=int, id=str, status=str, detail=str, note=str,
+                                      artifacts=list, screenshots=list, tablet_stats=list, synthetic_stats=list,
+                                      measurements=dict, identity=dict, attempts=list, tablet=(dict, nullable))
+                for group in ("tablet_stats", "synthetic_stats"):
+                    item[group] = [StatsSample.from_dict(sample) for sample in item[group]]
+                outcomes.append(CheckOutcome(**item))
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ValueError("Incompatible report schema; start a new report.") from exc
         return cls(data["machine_facts"], data["artifacts_dir"], outcomes, data["service_restore_errors"])
 
     def record(self, outcome):

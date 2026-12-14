@@ -580,6 +580,7 @@ class Daemon:
     # a slow link costs frame rate, never latency.
     MAX_IN_FLIGHT = 4
     SEND_TIMEOUT = 2    # seconds without progress on a socket write
+    FIRST_KEYFRAME_TIMEOUT_S = 15
     LINGER = 3.0        # keep the monitor this long after a client drops
 
     def __init__(self, args, record_limit=None):
@@ -592,6 +593,7 @@ class Daemon:
         self.client = None
         self.client_synced = False      # has it been sent a keyframe yet?
         self.keyframe_timer = None
+        self.keyframe_sending = False
         self.sprite = None              # last cursor image, for late joiners
         self.pointer = None
         self.pointer_on = False
@@ -677,13 +679,11 @@ class Daemon:
                 self.stats.frames += 1
                 self.stats.bytes += len(body)
                 self.stats.encode.append(spent)
-        delivered = self.send(client, record)
+        if kind == b"V" and flags & 1:
+            self.send(client, record, keyframe_source=source)
+        else:
+            self.send(client, record)
         if kind == b"V":
-            if delivered and flags & 1:
-                with self.ack_cond:
-                    if self.capture is source and self.client is client:
-                        self.client_synced = True
-                        self._cancel_keyframe_deadline()
             with self.stats.lock:
                 self.stats.backends.add(source.backend)
                 self.stats.relay.append(
@@ -724,12 +724,31 @@ class Daemon:
     def on_video_ack(self, captured_us):
         pass
 
-    def send(self, client, data):
+    def send(self, client, data, *, keyframe_source=None):
+        syncing = False
         try:
             with self.send_lock:
+                if keyframe_source is not None:
+                    with self.ack_cond:
+                        if self.capture is not keyframe_source or self.client is not client:
+                            return False
+                        syncing = not self.client_synced
+                        self.keyframe_sending = syncing
                 client.sendall(data)
+                if syncing:
+                    with self.ack_cond:
+                        if self.capture is keyframe_source and self.client is client:
+                            self.client_synced = True
+                            self.keyframe_sending = False
+                            self._cancel_keyframe_deadline()
         except OSError as exc:
-            self.drop_client(client, f"send failed: {exc}")
+            if syncing:
+                with self.ack_cond:
+                    if self.capture is keyframe_source and self.client is client:
+                        self.keyframe_sending = False
+                self._keyframe_expired(keyframe_source, client, why=f"keyframe send failed: {exc}")
+            else:
+                self.drop_client(client, f"send failed: {exc}")
             return False
         return True
 
@@ -825,6 +844,7 @@ class Daemon:
                     self.sent = self.acked = 0
                     self.capture_times.clear()
                     self.client_synced = False
+                    self.keyframe_sending = False
                     self.client = conn
                     if self.capture is None:
                         self.pointer = None
@@ -834,6 +854,7 @@ class Daemon:
                                       self.on_capture_exit, codec=codec)
                     with self.ack_cond:
                         self.capture = capture
+                        self._arm_keyframe_deadline(capture, conn, self.FIRST_KEYFRAME_TIMEOUT_S)
                     capture.start()
                     if not self.args.no_input:
                         self.pending_input_dpi = dpi
@@ -841,10 +862,7 @@ class Daemon:
                 else:
                     with self.ack_cond:
                         if not self.client_synced:
-                            self.keyframe_timer = threading.Timer(
-                                Capture.IDR_TIMEOUT_S, self._keyframe_expired, args=(self.capture, conn))
-                            self.keyframe_timer.daemon = True
-                            self.keyframe_timer.start()
+                            self._arm_keyframe_deadline(self.capture, conn, Capture.IDR_TIMEOUT_S)
                     self.capture.command("idr")
             except Exception as exc:
                 log.error("could not start the display: %s", exc)
@@ -931,16 +949,31 @@ class Daemon:
             self.keyframe_timer.cancel()
             self.keyframe_timer = None
 
-    def _keyframe_expired(self, capture, client):
+    def _arm_keyframe_deadline(self, capture, client, timeout):
+        self.keyframe_timer = threading.Timer(timeout, self._keyframe_expired, args=(capture, client))
+        self.keyframe_timer.daemon = True
+        self.keyframe_timer.start()
+
+    def _keyframe_expired(self, capture, client, *, why="tdcap did not deliver a keyframe in time"):
+        self.teardown(why, unsynced=(capture, client))
+
+    def teardown(self, why, *, unsynced=None):
         with self.lock:
             with self.ack_cond:
-                if self.capture is not capture or self.client is not client or self.client_synced:
-                    return
-            log.error("tdcap did not deliver a reconnect keyframe in time")
-            self.teardown("reconnect keyframe timed out", kill_capture=True)
-
-    def teardown(self, why, *, kill_capture=False):
-        with self.lock:
+                if unsynced is not None:
+                    # Once writing starts, SO_SNDTIMEO bounds a stalled send.
+                    # Only the writer knows if the entire keyframe made it out.
+                    capture, client = unsynced
+                    if (self.capture is not capture or self.client is not client
+                            or self.client_synced or self.keyframe_sending):
+                        return
+                capture, self.capture = self.capture, None
+                client, self.client = self.client, None
+                self._cancel_keyframe_deadline()
+                self.pointer = None
+                self.ack_cond.notify_all()
+            if unsynced is not None:
+                log.error("%s", why)
             if self.linger is not None:
                 self.linger.cancel()
                 self.linger = None
@@ -951,12 +984,6 @@ class Daemon:
                     devices.close()
                 except OSError:
                     log.exception("could not close virtual input devices")
-            with self.ack_cond:
-                capture, self.capture = self.capture, None
-                client, self.client = self.client, None
-                self._cancel_keyframe_deadline()
-                self.pointer = None
-                self.ack_cond.notify_all()
             if client is not None:
                 try:
                     client.shutdown(socket.SHUT_RDWR)
@@ -968,7 +995,7 @@ class Daemon:
                     log.exception("could not close tablet connection")
             if capture is not None:
                 log.info("removing the virtual monitor (%s)", why)
-                if kill_capture:
+                if unsynced is not None:
                     capture.stop(kill=True)
                 else:
                     capture.stop()
