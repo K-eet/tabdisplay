@@ -25,6 +25,7 @@ import java.nio.ByteOrder;
 public class DisplayActivityTest {
     private ActivityController<DisplayActivity> controller;
     private DisplayActivity activity;
+    private FrameLayout root;
     private SurfaceView video;
     private ImageView pointer;
 
@@ -33,7 +34,7 @@ public class DisplayActivityTest {
         controller = Robolectric.buildActivity(DisplayActivity.class).create();
         activity = controller.get();
         FrameLayout content = activity.findViewById(android.R.id.content);
-        FrameLayout root = (FrameLayout) content.getChildAt(0);
+        root = (FrameLayout) content.getChildAt(0);
         video = (SurfaceView) root.getChildAt(0);
         pointer = (ImageView) ((FrameLayout) root.getChildAt(1)).getChildAt(0);
     }
@@ -44,7 +45,7 @@ public class DisplayActivityTest {
     }
 
     private void showStationaryPointer() {
-        video.layout(0, 0, 1920, 1000);
+        root.layout(0, 0, 1920, 1000);
         activity.resizeVideoSurface(1280, 800);
         ByteBuffer sprite = ByteBuffer.allocate(16 + 12).order(ByteOrder.LITTLE_ENDIAN);
         sprite.putInt(1).putInt(3).putInt(1).putInt(2).rewind();
@@ -65,12 +66,12 @@ public class DisplayActivityTest {
     }
 
     @Test
-    public void pointerUsesEachViewAxisEvenWhenTheBufferDoesNotResize() {
+    public void pointerFollowsTheViewportEvenWhenTheBufferDoesNotResize() {
         showStationaryPointer();
-        assertTransform(1.5f, 1.25f, 150f, 100f);
-        video.layout(0, 0, 1280, 1600);
+        assertTransform(1.25f, 1.25f, 285f, 100f);
+        root.layout(0, 0, 1280, 1600);
         shadowOf(Looper.getMainLooper()).idle();
-        assertTransform(1f, 2f, 100f, 160f);
+        assertTransform(1f, 1f, 100f, 480f);
     }
 
     @Test
@@ -79,7 +80,7 @@ public class DisplayActivityTest {
         pointer.setTranslationX(0f);
         activity.surfaceChanged(video.getHolder(), 0, 1280, 800);
         shadowOf(Looper.getMainLooper()).idle();
-        assertTransform(1.5f, 1.25f, 150f, 100f);
+        assertTransform(1.25f, 1.25f, 285f, 100f);
     }
 
     @Test
@@ -87,7 +88,7 @@ public class DisplayActivityTest {
         showStationaryPointer();
         activity.resizeVideoSurface(960, 1000);
         shadowOf(Looper.getMainLooper()).idle();
-        assertTransform(2f, 1f, 200f, 80f);
+        assertTransform(1f, 1f, 580f, 80f);
     }
 
     @Test

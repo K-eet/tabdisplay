@@ -76,6 +76,7 @@ public class DisplayActivity extends Activity implements SurfaceHolder.Callback 
     private static final int OPERATING_RATE = 120;
 
     private final Handler ui = new Handler(Looper.getMainLooper());
+    private FrameLayout root;
     private SurfaceView video;
     private ImageView pointer;
     private TextView status;
@@ -92,6 +93,7 @@ public class DisplayActivity extends Activity implements SurfaceHolder.Callback 
     private boolean ptrSpriteChanged;
     private boolean ptrUpdateQueued;
     private int streamWidth, streamHeight;   // UI thread
+    private DisplayGeometry.Viewport viewport = DisplayGeometry.fit(0, 0, 0, 0);
 
     // Input forwarding (UI thread), and the link to send it on.
     // Socket writes are not allowed on the UI thread, where input arrives.
@@ -118,17 +120,17 @@ public class DisplayActivity extends Activity implements SurfaceHolder.Callback 
         w.getAttributes().layoutInDisplayCutoutMode =
                 WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
 
-        FrameLayout root = new FrameLayout(this);
+        root = new FrameLayout(this);
         root.setBackgroundColor(Color.BLACK);
+        root.addOnLayoutChangeListener((v, l, t, r, b, oldL, oldT, oldR, oldB) -> {
+            if (r - l != oldR - oldL || b - t != oldB - oldT) updateVideoGeometry();
+        });
 
         video = new SurfaceView(this);
         video.getHolder().addCallback(this);
-        video.addOnLayoutChangeListener((v, l, t, r, b, oldL, oldT, oldR, oldB) -> {
-            if (r - l != oldR - oldL || b - t != oldB - oldT) refreshPointer();
-        });
         root.addView(video, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.MATCH_PARENT));
+                FrameLayout.LayoutParams.MATCH_PARENT, Gravity.CENTER));
 
         // The window declares the area under a SurfaceView transparent and
         // the system composer discards whatever the window draws there,
@@ -217,7 +219,7 @@ public class DisplayActivity extends Activity implements SurfaceHolder.Callback 
     @Override
     public void surfaceChanged(SurfaceHolder holder, int format, int w, int h) {
         Log.i(TAG, "surface " + w + "x" + h);
-        refreshPointer();
+        updateVideoGeometry();
     }
 
     @Override
@@ -241,11 +243,11 @@ public class DisplayActivity extends Activity implements SurfaceHolder.Callback 
         try { s.close(); } catch (IOException ignore) { }
     }
 
-    /** Panel size in pixels, long side first (the activity is landscape). */
-    private int[] panelSize() {
-        Display.Mode m = getDisplay().getMode();
-        int a = m.getPhysicalWidth(), b = m.getPhysicalHeight();
-        return new int[] {Math.max(a, b), Math.min(a, b)};
+    private DisplayGeometry.Panel panel() {
+        Display.Mode mode = getDisplay().getMode();
+        DisplayMetrics metrics = getResources().getDisplayMetrics();
+        return DisplayGeometry.panel(mode.getPhysicalWidth(), mode.getPhysicalHeight(),
+                metrics.xdpi, metrics.densityDpi);
     }
 
     // ------------------------------------------------------------------
@@ -275,8 +277,7 @@ public class DisplayActivity extends Activity implements SurfaceHolder.Callback 
 
     private void forwardInput(MotionEvent e) {
         Decoder link = sender;
-        float w = video.getWidth(), h = video.getHeight();
-        if (link == null || w <= 1 || h <= 1) return;
+        if (link == null || viewport.width() <= 1 || viewport.height() <= 1) return;
         int action = e.getActionMasked();
 
         int stylus = -1;
@@ -289,7 +290,7 @@ public class DisplayActivity extends Activity implements SurfaceHolder.Callback 
                 fingersDown = false;
                 post(link, Wire.fingers(0, null, null, null, null));
             }
-            forwardPen(link, e, stylus, action, w, h);
+            forwardPen(link, e, stylus, action);
             return;
         }
         if (penInRange) return;
@@ -301,8 +302,8 @@ public class DisplayActivity extends Activity implements SurfaceHolder.Callback 
         for (int i = 0; i < n; i++) {
             fId[i] = e.getPointerId(i);
             fDown[i] = !allUp && i != lifted;
-            fX[i] = Wire.unit(e.getX(i) / (w - 1));
-            fY[i] = Wire.unit(e.getY(i) / (h - 1));
+            fX[i] = viewport.inputX(e.getX(i));
+            fY[i] = viewport.inputY(e.getY(i));
         }
         fingersDown = !allUp;
         post(link, Wire.fingers(n, fId, fDown, fX, fY));
@@ -318,8 +319,7 @@ public class DisplayActivity extends Activity implements SurfaceHolder.Callback 
         inputTx.execute(() -> link.send(message));
     }
 
-    private void forwardPen(Decoder link, MotionEvent e, int i, int action,
-                            float w, float h) {
+    private void forwardPen(Decoder link, MotionEvent e, int i, int action) {
         boolean gone = action == MotionEvent.ACTION_HOVER_EXIT
                 || action == MotionEvent.ACTION_CANCEL;
         boolean touching = action == MotionEvent.ACTION_DOWN
@@ -353,7 +353,7 @@ public class DisplayActivity extends Activity implements SurfaceHolder.Callback 
             // direction the pen leans, 0 = towards the top of the screen.
             double deg = Math.toDegrees(tilt);
             post(link, Wire.pen(flags,
-                    Wire.unit(x / (w - 1)), Wire.unit(y / (h - 1)),
+                    viewport.inputX(x), viewport.inputY(y),
                     touching ? Wire.unit(p) : 0,
                     (int) Math.round(Math.sin(dir) * deg),
                     (int) Math.round(-Math.cos(dir) * deg)));
@@ -371,10 +371,22 @@ public class DisplayActivity extends Activity implements SurfaceHolder.Callback 
     }
 
     void resizeVideoSurface(int width, int height) {
-        // The compositor scales the stream to the view; the pointer follows.
         streamWidth = width;
         streamHeight = height;
         video.getHolder().setFixedSize(width, height);
+        updateVideoGeometry();
+    }
+
+    private void updateVideoGeometry() {
+        viewport = DisplayGeometry.fit(root.getWidth(), root.getHeight(),
+                streamWidth, streamHeight);
+        FrameLayout.LayoutParams params = (FrameLayout.LayoutParams) video.getLayoutParams();
+        if (viewport.width() > 0 && viewport.height() > 0
+                && (params.width != viewport.width() || params.height != viewport.height())) {
+            params.width = viewport.width();
+            params.height = viewport.height();
+            video.setLayoutParams(params);
+        }
         refreshPointer();
     }
 
@@ -404,8 +416,8 @@ public class DisplayActivity extends Activity implements SurfaceHolder.Callback 
                 ptrSpriteChanged = false;
             }
         }
-        float scaleX = pointerScale(video.getWidth(), streamWidth);
-        float scaleY = pointerScale(video.getHeight(), streamHeight);
+        float scaleX = pointerScale(viewport.width(), streamWidth);
+        float scaleY = pointerScale(viewport.height(), streamHeight);
         if (sprite != null) {
             pointer.setImageBitmap(sprite);
             pointer.setPivotX(0);
@@ -413,8 +425,8 @@ public class DisplayActivity extends Activity implements SurfaceHolder.Callback 
         }
         pointer.setScaleX(scaleX);
         pointer.setScaleY(scaleY);
-        pointer.setTranslationX(x * scaleX);
-        pointer.setTranslationY(y * scaleY);
+        pointer.setTranslationX(viewport.left() + x * scaleX);
+        pointer.setTranslationY(viewport.top() + y * scaleY);
         int want = visible && status.getVisibility() != View.VISIBLE
                 ? View.VISIBLE : View.GONE;
         if (pointer.getVisibility() != want) pointer.setVisibility(want);
@@ -570,12 +582,11 @@ public class DisplayActivity extends Activity implements SurfaceHolder.Callback 
         }
 
         void sendHello(OutputStream out, VideoDecoders decoders) throws IOException {
-            int[] size = panelSize();
-            DisplayMetrics metrics = getResources().getDisplayMetrics();
+            DisplayGeometry.Panel panel = panel();
             int mask = DecoderSelection.advertisedMask(hevcFailed,
-                    codec -> !decoders.candidates(codec, size[0], size[1]).isEmpty(),
+                    codec -> !decoders.candidates(codec, panel.width(), panel.height()).isEmpty(),
                     decoders::supportsMime);
-            out.write(Wire.hello(size[0], size[1], Math.round(metrics.xdpi), mask));
+            out.write(Wire.hello(panel.width(), panel.height(), panel.dpi(), mask));
             out.flush();
         }
 
