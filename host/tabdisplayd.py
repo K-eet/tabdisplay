@@ -82,13 +82,17 @@ def pack_msg(kind, payload=b""):
     return kind.encode() + struct.pack("<I", len(payload)) + payload
 
 
+def valid_size(width, height):
+    return 128 <= width <= 4096 and 128 <= height <= 4096
+
+
 def parse_hello(payload):
     if len(payload) < 22 or payload[:4] != b"TABD":
         raise ConnectionError("not a tabdisplay client")
     version, width, height, dpi, codecs = struct.unpack("<HIIII", payload[4:22])
     if version != VERSION:
         raise ConnectionError(f"client speaks v{version}, daemon v{VERSION}")
-    if not (128 <= width <= 4096 and 128 <= height <= 4096):
+    if not valid_size(width, height):
         raise ConnectionError(f"implausible size {width}x{height}")
     return width, height, dpi, codecs
 
@@ -111,6 +115,7 @@ class Layout:
         self.path = path
         self.default_scale = default_scale
         self.applying = False
+        self.restore_pending = False
         self.settled = False    # set once the initial layout is in place
         self.virtual_rect = None    # logical x, y, w, h of our monitor
         self.virtual_spec = None    # its [vendor, product, serial]
@@ -159,14 +164,23 @@ class Layout:
                                if not Layout._virtual(m[0])))
 
     def wait_and_apply(self, timeout=5.0):
+        self.restore_pending = True
+        self.settled = False
+        self.virtual_spec = self.virtual_rect = None
+        saw_virtual = False
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             serial, monitors, logical, _ = self._state()
             if any(self._virtual(m[0]) for lm in logical for m in lm[5]):
-                self._apply(serial, monitors, logical)
-                return True
+                saw_virtual = True
+                self._note_rect(monitors, logical)
+                if self._apply(serial, monitors, logical):
+                    return True
             time.sleep(0.1)
-        log.warning("virtual monitor did not appear in the layout")
+        if saw_virtual:
+            log.warning("initial layout is still pending for the virtual monitor")
+        else:
+            log.warning("virtual monitor did not appear in the layout")
         return False
 
     def _apply(self, serial, monitors, logical):
@@ -178,6 +192,8 @@ class Layout:
         saved = self._load().get(self._key(logical))
         out = []
         for x, y, scale, transform, primary, mons, _props in logical:
+            if any(m[0] not in modes for m in mons):
+                return False
             conn = mons[0][0]
             if self._virtual(conn):
                 want = saved["scale"] if saved else self.default_scale
@@ -200,16 +216,19 @@ class Layout:
                      [(lm[5][0][0], lm[0], lm[1], round(lm[2], 3)) for lm in out])
         except GLib.Error as exc:
             log.warning("could not apply layout (%s)", exc.message)
-            if saved:
+            if saved and exc.matches(Gio.dbus_error_quark(), Gio.DBusError.INVALID_ARGS):
                 # A stale arrangement (e.g. overlapping) must not block the
                 # scale from being applied next time.
                 data = self._load()
                 data.pop(self._key(logical), None)
                 self._save(data)
+            return False
         finally:
             self.applying = False
-            self.settled = True
+        self.restore_pending = False
+        self.settled = True
         self.refresh_rect()
+        return True
 
     def _save(self, data):
         os.makedirs(os.path.dirname(self.path), exist_ok=True)
@@ -220,13 +239,17 @@ class Layout:
 
     def remember(self):
         """Record the current arrangement (called on MonitorsChanged)."""
-        if self.applying or not self.settled:
+        if self.applying or not (self.restore_pending or self.settled):
             return
         try:
-            _serial, monitors, logical, _ = self._state()
+            serial, monitors, logical, _ = self._state()
         except GLib.Error:
             return
         self._note_rect(monitors, logical)
+        if self.restore_pending:
+            if any(self._virtual(m[0]) for lm in logical for m in lm[5]):
+                self._apply(serial, monitors, logical)
+            return
         entry = {"pos": {}}
         for x, y, scale, _t, _p, mons, _props in logical:
             conn = mons[0][0]
@@ -335,7 +358,7 @@ class Capture:
                     if not chunk:
                         raise EOFError
                     body += chunk
-                self.on_record(head, bytes(body))
+                self.on_record(self, head, bytes(body))
         except (EOFError, OSError, ValueError):
             pass
         code = self.proc.wait()
@@ -421,10 +444,12 @@ class Daemon:
     # from the encoder, which makes tdcap drop frames *before* encoding:
     # a slow link costs frame rate, never latency.
     MAX_IN_FLIGHT = 4
+    SEND_TIMEOUT = 2    # seconds without progress on a socket write
     LINGER = 3.0        # keep the monitor this long after a client drops
 
-    def __init__(self, args):
+    def __init__(self, args, record_limit=None):
         self.args = args
+        self.record_limit = record_limit
         self.bus = Gio.bus_get_sync(Gio.BusType.SESSION)
         self.layout = Layout(self.bus, args.layout_file, args.scale)
         self.lock = threading.RLock()
@@ -436,6 +461,7 @@ class Daemon:
         self.pointer_on = False
         self.scrubber = Scrubber()
         self.input = None               # virtual touchscreen + pen
+        self.pending_input_dpi = None
         self.sent = self.acked = 0
         self.ack_cond = threading.Condition()
         self.send_lock = threading.Lock()
@@ -446,62 +472,103 @@ class Daemon:
                                   lambda *a: self._monitors_changed())
 
     def _monitors_changed(self):
-        if self.capture is not None:
-            threading.Thread(target=self.layout.remember, daemon=True).start()
+        capture = self.capture
+        if capture is not None:
+            threading.Thread(target=self._remember_layout, args=(capture,),
+                             daemon=True).start()
+
+    def _remember_layout(self, capture):
+        with self.lock:
+            if self.capture is capture:
+                self.layout.remember()
+                self._open_input_if_ready(capture)
+
+    def _open_input_if_ready(self, capture):
+        spec = self.layout.virtual_spec
+        if self.pending_input_dpi is not None and spec:
+            dpi, self.pending_input_dpi = self.pending_input_dpi, None
+            self.input = inputdev.open_devices(*capture.size, dpi, spec)
 
     # -- records from tdcap (tdcap-out thread) ------------------------------
 
-    def on_record(self, head, body):
+    def on_record(self, source, head, body):
         kind = head[:1]
+        with self.ack_cond:
+            if self.capture is not source:
+                return
+            client = self.client
+            if self.record_limit is not None and len(body) > self.record_limit:
+                if kind == b"V" and not self.client_synced and not (body[12] & 1):
+                    return
+                if client is not None:
+                    log.warning("encoder record exceeds the wire limit")
+                    # Wake the client reader to drop this connection, without
+                    # taking the teardown lock on the capture pump.
+                    try:
+                        client.shutdown(socket.SHUT_RDWR)
+                    except OSError:
+                        pass
+                return
+            record = head + body
+            if kind == b"S":
+                self.sprite = record
+                if len(body) > 16:
+                    self._save_sprite(record)
+            elif kind == b"P":
+                self.pointer = record
+                self._note_pointer_crossing(bool(body[8]))
         if kind == b"S":
-            self.sprite = head + body
-            if len(body) > 16:
-                self._save_sprite(head + body)
             if DEBUG:
                 log.info("sprite %s, %d bytes, %d non-transparent px",
                          struct.unpack_from("<IIii", body), len(body) - 16,
                          sum(1 for a in body[19::4] if a))
         elif kind == b"P":
-            self.pointer = head + body
-            on = bool(body[8])
             if DEBUG:
                 log.info("pointer %s", struct.unpack("<iiB", body))
-            if on != self.pointer_on:
-                # Crossing onto or off the monitor is when mutter leaves
-                # a stale pointer image behind (see scrub.py). Repaint
-                # once the crossing has settled.
-                self.pointer_on = on
-                rect = self.layout.virtual_rect
-                if rect:
-                    self.scrubber.scrub(*rect, delay=0.12)
-        client = self.client
         if client is None:
             return
         if kind == b"V":
-            key = body[12] & 1
-            if not self.client_synced:
-                if not key:
-                    return
-                self.client_synced = True
-            with self.ack_cond:
-                deadline = time.monotonic() + 0.5
-                while (self.sent - self.acked >= self.MAX_IN_FLIGHT
-                       and self.client is client):
-                    left = deadline - time.monotonic()
-                    if left <= 0:
-                        break
-                    self.ack_cond.wait(left)
-                self.sent += 1
+            if not self._reserve_video_frame(source, client, bool(body[12] & 1)):
+                return
             with self.stats.lock:
                 self.stats.frames += 1
                 self.stats.bytes += len(body)
                 self.stats.encode.append(struct.unpack_from("<I", body, 8)[0])
-        self.send(client, head + body)
+        self.send(client, record)
         if kind == b"V":
             ts, spent = struct.unpack_from("<QI", body)
             with self.stats.lock:
                 self.stats.relay.append(
                     time.monotonic_ns() // 1000 - ts - spent)
+
+    def _note_pointer_crossing(self, on):
+        if on != self.pointer_on:
+            # Crossing onto or off the monitor is when mutter leaves
+            # a stale pointer image behind (see scrub.py). Repaint
+            # once the crossing has settled.
+            self.pointer_on = on
+            rect = self.layout.virtual_rect
+            if rect:
+                self.scrubber.scrub(*rect, delay=0.12)
+
+    def _reserve_video_frame(self, source, client, is_keyframe):
+        with self.ack_cond:
+            if self.capture is not source or self.client is not client:
+                return False
+            if not self.client_synced and not is_keyframe:
+                return False
+            deadline = time.monotonic() + 0.5
+            while (self.sent - self.acked >= self.MAX_IN_FLIGHT
+                   and self.client is client):
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    break
+                self.ack_cond.wait(left)
+            if self.capture is not source or self.client is not client:
+                return False
+            self.client_synced = True
+            self.sent += 1
+            return True
 
     def send(self, client, data):
         try:
@@ -558,6 +625,9 @@ class Daemon:
         # A small send buffer keeps queued-but-unsent video short; the
         # in-flight limit does the rest.
         conn.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 256 * 1024)
+        # Keep blocking reads for idle clients, but bound stalled writes.
+        conn.setsockopt(socket.SOL_SOCKET, socket.SO_SNDTIMEO,
+                        struct.pack("@ll", self.SEND_TIMEOUT, 0))
         try:
             conn.settimeout(5)
             kind, payload = read_msg(conn)
@@ -587,47 +657,50 @@ class Daemon:
                 conn.sendall(pack_msg("C", struct.pack(
                     "<HIIB", VERSION, width, height,
                     1 if self.args.codec == "hevc" else 0)))
-                # An empty image means "hidden" and is not worth replaying.
-                if self.sprite is None or len(self.sprite) <= 21:
-                    self.sprite = self._load_sprite()
-                for cached in (self.sprite, self.pointer):
-                    if cached:
-                        conn.sendall(cached)
                 with self.ack_cond:
+                    # An empty image means "hidden" and is not worth replaying.
+                    if self.sprite is None or len(self.sprite) <= 21:
+                        self.sprite = self._load_sprite()
+                    for cached in (self.sprite, self.pointer):
+                        if cached:
+                            conn.sendall(cached)
                     self.sent = self.acked = 0
-                self.client_synced = False
-                self.client = conn
+                    self.client_synced = False
+                    self.client = conn
+                    if self.capture is None:
+                        self.pointer = None
                 if self.capture is None:
-                    self.pointer = None
-                    self.layout.settled = False
-                    self.capture = Capture(self.bus, self.args, width, height,
-                                           self.layout, self.on_record,
-                                           self.on_capture_exit)
-                    self.capture.start()
+                    capture = Capture(self.bus, self.args, width, height,
+                                      self.layout, self.on_record,
+                                      self.on_capture_exit)
+                    with self.ack_cond:
+                        self.capture = capture
+                    capture.start()
                     if not self.args.no_input:
-                        self.input = inputdev.open_devices(
-                            width, height, dpi, self.layout.virtual_spec)
+                        self.pending_input_dpi = dpi
+                        self._open_input_if_ready(capture)
                 else:
                     self.capture.command("idr")
             except Exception as exc:
                 log.error("could not start the display: %s", exc)
-                self.client = None
-                conn.close()
                 self.teardown("startup failed")
+                conn.close()
                 return
 
         try:
             while True:
                 kind, payload = read_msg(conn)
                 if kind == "A" and len(payload) >= 12:
+                    with self.ack_cond:
+                        if self.client is not conn:
+                            break
+                        self.acked += 1
+                        self.ack_cond.notify_all()
                     ts, held = struct.unpack_from("<QI", payload)
                     now = time.monotonic_ns() // 1000
                     with self.stats.lock:
                         self.stats.latency.append(now - ts)
                         self.stats.held.append(held)
-                    with self.ack_cond:
-                        self.acked += 1
-                        self.ack_cond.notify_all()
                 elif kind in "FN":
                     devices = self.input
                     if devices is not None:
@@ -650,11 +723,11 @@ class Daemon:
                     pass
                 return
             log.info("tablet disconnected (%s)", why)
-            self.client = None
+            with self.ack_cond:
+                self.client = None
+                self.ack_cond.notify_all()
             if self.input is not None:
                 self.input.release_all()    # no finger left held down
-            with self.ack_cond:
-                self.ack_cond.notify_all()
             try:
                 conn.shutdown(socket.SHUT_RDWR)
             except OSError:
@@ -677,19 +750,24 @@ class Daemon:
             if self.linger is not None:
                 self.linger.cancel()
                 self.linger = None
+            self.pending_input_dpi = None
             devices, self.input = self.input, None
             if devices is not None:
                 devices.close()
-            capture, self.capture = self.capture, None
+            with self.ack_cond:
+                capture, self.capture = self.capture, None
+                client, self.client = self.client, None
+                self.pointer = None
+                self.ack_cond.notify_all()
+            if client is not None:
+                try:
+                    client.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+                client.close()
             if capture is not None:
                 log.info("removing the virtual monitor (%s)", why)
                 capture.stop()
-            client, self.client = self.client, None
-            if client is not None:
-                try:
-                    client.close()
-                except OSError:
-                    pass
 
     # -- housekeeping -------------------------------------------------------
 
@@ -697,7 +775,8 @@ class Daemon:
         tick = 0
         while True:
             time.sleep(1)
-            client = self.client
+            with self.ack_cond:
+                client = self.client
             if client is not None:
                 self.send(client, pack_msg("T", struct.pack(
                     "<Q", time.monotonic_ns() // 1000)))
@@ -729,20 +808,24 @@ class Daemon:
             time.sleep(0.1)
             with self.ack_cond:
                 sent = self.sent
+                client = self.client
+            capture = self.capture
+            if capture is None or client is None:
+                last_frames, quiet, topped = -1, 0, 0
+                continue
             if sent != last_frames and topped == 0:
                 last_frames, quiet = sent, 0
                 continue
-            quiet += 1
-            if self.capture is None or self.client is None:
-                topped = 0
+            if quiet is None:
                 continue
+            quiet += 1
             if sent != last_frames:         # our own top-up frame arrived
                 last_frames = sent
                 if topped >= 3:
-                    topped, quiet = 0, -10**9   # done until real motion
+                    topped, quiet = 0, None   # done until real motion
                     continue
             if quiet >= 2 and topped < 3:
-                self.capture.command("refine")
+                capture.command("refine")
                 topped += 1
                 quiet = 0
 
@@ -804,15 +887,29 @@ class Adb:
     def loop(self):
         up = False
         fails = 0
+        next_reverse_warning = 0
         while True:
             state = self._state()
             if state == "device":
                 fails = 0
-                if not up:
-                    up = self.bring_up()
-                elif self._adb("reverse", "--list").stdout.strip() == "":
-                    up = False          # adbd restarted: rules are gone
-                    continue
+                try:
+                    if not up:
+                        up = self.bring_up()
+                    else:
+                        rules = self._adb("reverse", "--list")
+                        if rules.returncode:
+                            now = time.monotonic()
+                            if now >= next_reverse_warning:
+                                log.warning("adb reverse --list failed (exit %d): %s",
+                                            rules.returncode, rules.stderr.strip())
+                                next_reverse_warning = now + 10
+                        elif not any(line.split()[-2:] ==
+                                     ["tcp:7070", f"tcp:{self.args.port}"]
+                                     for line in rules.stdout.splitlines()):
+                            up = False
+                            continue
+                except (subprocess.TimeoutExpired, OSError) as exc:
+                    log.warning("could not check or set up adb reverse: %s", exc)
             else:
                 if up:
                     log.info("tablet unplugged")
@@ -827,6 +924,16 @@ class Adb:
                     subprocess.run(["adb", "kill-server"],
                                    capture_output=True)
             time.sleep(1.0 if up else 0.5)
+
+
+def parse_size(value):
+    try:
+        w, h = (int(n) for n in value.split("x"))
+        if valid_size(w, h):
+            return w, h
+    except ValueError:
+        pass
+    raise argparse.ArgumentTypeError("expected WxH with dimensions in 128..4096")
 
 
 def build_parser():
@@ -854,7 +961,7 @@ def build_parser():
     p.add_argument("--fps", type=int, default=60,
                    help="refresh rate of the virtual monitor and of the "
                         "stream; match the tablet's panel")
-    p.add_argument("--size", type=lambda v: tuple(int(n) for n in v.split("x")),
+    p.add_argument("--size", type=parse_size,
                    help="WxH of the virtual monitor instead of the tablet's "
                         "native size; the tablet scales it to fit")
     p.add_argument("--scale", type=float, default=1.75,

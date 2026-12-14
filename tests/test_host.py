@@ -2,8 +2,15 @@
 import os
 import socket
 import struct
+import subprocess
 import sys
+import threading
 import unittest
+from contextlib import redirect_stderr
+from io import StringIO
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "host"))
 import tabdisplayd as td  # noqa: E402
@@ -39,6 +46,7 @@ class WireTest(unittest.TestCase):
         a, b = socket.socketpair()
         try:
             a.sendall(b"V" + struct.pack("<I", (64 << 20) + 1))
+            a.shutdown(socket.SHUT_WR)
             with self.assertRaises(ConnectionError):
                 td.read_msg(b)
         finally:
@@ -73,6 +81,303 @@ class LayoutKeyTest(unittest.TestCase):
         b = td.Layout._key(self.logical("DP-3", "eDP-1", "Meta-7"))
         self.assertEqual(a, b)
         self.assertEqual(a, "DP-3,eDP-1")
+
+    def test_incomplete_current_modes_are_not_applied(self):
+        bus = Mock()
+        layout = td.Layout(bus, None, 1.75)
+        layout._load = Mock(return_value={})
+        monitors = [(("Meta-0", "v", "p", "s"), [], {})]
+        self.assertFalse(layout._apply(1, monitors, self.logical("Meta-0")))
+        bus.call_sync.assert_not_called()
+        self.assertFalse(layout.settled)
+
+    def test_startup_refreshes_virtual_rect_after_applying(self):
+        layout = td.Layout(Mock(), None, 1.75)
+        layout._load = Mock(return_value={})
+        spec = ("Meta-0", "vendor", "product", "new-serial")
+        modes = [("mode", 1280, 800, 60, 1.0, [1.0, 2.0], {"is-current": True})]
+        monitors = [(spec, modes, {})]
+        layout._state = Mock(side_effect=[
+            (1, monitors, [(0, 0, 1.0, 0, True, [spec], {})], {}),
+            (2, monitors, [(0, 0, 2.0, 0, True, [spec], {})], {}),
+        ])
+        self.assertTrue(layout.wait_and_apply())
+        self.assertEqual(layout.virtual_spec, ["vendor", "product", "new-serial"])
+        self.assertEqual(layout.virtual_rect, (0, 0, 640, 400))
+
+    def test_startup_keeps_virtual_identity_if_modes_never_settle(self):
+        layout = td.Layout(Mock(), None, 1.75)
+        layout._load = Mock(return_value={})
+        layout.virtual_spec = ["vendor", "product", "old-serial"]
+        spec = ("Meta-0", "vendor", "product", "new-serial")
+        layout._state = Mock(return_value=(
+            1, [(spec, [], {})], [(0, 0, 1.0, 0, True, [spec], {})], {}))
+        with patch.object(td.time, "monotonic", side_effect=[0, 0, 6]), \
+                patch.object(td.time, "sleep"):
+            self.assertFalse(layout.wait_and_apply())
+        self.assertEqual(layout.virtual_spec, ["vendor", "product", "new-serial"])
+        self.assertFalse(layout.settled)
+
+    def test_monitor_notification_retries_restore_after_timeout(self):
+        bus = Mock()
+        layout = td.Layout(bus, None, 1.75)
+        saved = {"scale": 2.0, "pos": {"virtual": [120, 60]}}
+        layout._load = Mock(return_value={"": saved})
+        layout._save = Mock()
+        spec = ("Meta-0", "vendor", "product", "serial")
+        logical = self.logical("Meta-0")
+        incomplete = (1, [(spec, [], {})], logical, {})
+        mode = ("mode", 1280, 800, 60, 1.0, [1.0, 2.0], {"is-current": True})
+        complete = (2, [(spec, [mode], {})], logical, {})
+        layout._state = Mock(side_effect=[incomplete, incomplete, complete, complete])
+        with patch.object(td.time, "monotonic", side_effect=[0, 0, 6]), \
+                patch.object(td.time, "sleep"), self.assertLogs(td.log, "WARNING") as logs:
+            self.assertFalse(layout.wait_and_apply())
+        self.assertIn("initial layout is still pending", logs.output[0])
+        layout.remember()
+        self.assertFalse(layout.settled)
+        layout._save.assert_not_called()
+        bus.call_sync.assert_not_called()
+        layout.remember()
+        self.assertTrue(layout.settled)
+        self.assertFalse(layout.restore_pending)
+        request = bus.call_sync.call_args.args[4].unpack()
+        self.assertEqual(request[0], 2)
+        self.assertEqual(request[2][0][:3], (120, 60, 2.0))
+        layout._save.assert_not_called()
+
+    def test_failed_apply_leaves_restore_pending(self):
+        bus = Mock()
+        bus.call_sync.side_effect = td.GLib.Error("stale snapshot")
+        layout = td.Layout(bus, None, 1.75)
+        layout._load = Mock(return_value={})
+        spec = ("Meta-0", "vendor", "product", "serial")
+        mode = ("mode", 1280, 800, 60, 1.0, [1.0, 2.0], {"is-current": True})
+        layout._state = Mock(return_value=(1, [(spec, [mode], {})],
+                                          self.logical("Meta-0"), {}))
+        with patch.object(td.time, "monotonic", side_effect=[0, 0, 6]), \
+                patch.object(td.time, "sleep"), self.assertLogs(td.log, "WARNING"):
+            self.assertFalse(layout.wait_and_apply())
+        self.assertTrue(layout.restore_pending)
+        self.assertFalse(layout.settled)
+
+    def test_deferred_restore_keeps_saved_layout_after_stale_serial(self):
+        bus = Mock()
+        stale = td.Gio.DBusError.new_for_dbus_error(
+            "org.freedesktop.DBus.Error.AccessDenied",
+            "The requested configuration is based on stale information")
+        bus.call_sync.side_effect = [stale, None]
+        with TemporaryDirectory() as work:
+            layout = td.Layout(bus, os.path.join(work, "layout.json"), 1.75)
+            saved = {"": {"scale": 1.0, "pos": {"virtual": [120, 60]}}}
+            layout._save(saved)
+            spec = ("Meta-0", "vendor", "product", "serial")
+            mode = ("mode", 1280, 800, 60, 1.0, [1.0, 2.0], {"is-current": True})
+            logical = self.logical("Meta-0")
+            incomplete = (1, [(spec, [], {})], logical, {})
+            monitors = [(spec, [mode], {})]
+            layout._state = Mock(side_effect=[
+                incomplete, (2, monitors, logical, {}),
+                (3, monitors, logical, {}), (3, monitors, logical, {}),
+            ])
+            with patch.object(td.time, "monotonic", side_effect=[0, 0, 6]), \
+                    patch.object(td.time, "sleep"), self.assertLogs(td.log, "WARNING"):
+                self.assertFalse(layout.wait_and_apply())
+            with self.assertLogs(td.log, "WARNING"):
+                layout.remember()
+            self.assertTrue(layout.restore_pending)
+            self.assertEqual(layout._load(), saved)
+
+            layout.remember()
+            self.assertTrue(layout.settled)
+            self.assertFalse(layout.restore_pending)
+            request = bus.call_sync.call_args.args[4].unpack()
+            self.assertEqual(request[0], 3)
+            self.assertEqual(request[2][0][:3], (120, 60, 1.0))
+
+
+class DaemonTest(unittest.TestCase):
+    def test_monitor_notification_only_opens_input_for_the_active_capture(self):
+        spec = ("Meta-0", "vendor", "product", "serial")
+        mode = ("mode", 2560, 1600, 60, 1.0, [1.0, 2.0], {"is-current": True})
+        complete = (2, [(spec, [mode], {})],
+                    [(0, 0, 1.0, 0, True, [spec], {})], {})
+
+        for timing in ("early", "late", "retired"):
+            with self.subTest(timing=timing):
+                bus = Mock()
+                args = td.build_parser().parse_args([])
+                with patch.object(td.Gio, "bus_get_sync", return_value=bus), \
+                        patch.object(td, "Scrubber"):
+                    daemon = td.Daemon(args)
+                daemon._load_sprite = Mock(return_value=None)
+                daemon.layout._load = Mock(return_value={})
+                daemon.layout._save = Mock()
+                daemon.layout._state = Mock(side_effect=[
+                    complete if timing == "early" else (1, [], [], {}),
+                    complete, complete, complete,
+                ])
+                signal_callback = bus.signal_subscribe.call_args.args[-1]
+                open_args = (2560, 1600, 244, list(spec[1:]))
+
+                with patch.object(td.Capture, "start", autospec=True,
+                                  side_effect=lambda cap: cap.layout.wait_and_apply()), \
+                        patch.object(td.time, "monotonic", side_effect=[0, 0, 6]), \
+                        patch.object(td.time, "sleep"), patch.object(td.threading, "Timer"), \
+                        patch.object(td, "read_msg", side_effect=[("H", hello()), ConnectionError]), \
+                        patch.object(td.inputdev, "open_devices") as open_devices:
+                    daemon.handle_client(Mock())
+                    if timing == "early":
+                        open_devices.assert_called_once_with(*open_args)
+                    else:
+                        open_devices.assert_not_called()
+                    with patch.object(td.threading, "Thread") as thread:
+                        signal_callback()
+                    worker = thread.call_args.kwargs
+                    if timing == "retired":
+                        daemon.teardown("test retirement")
+                        reads = daemon.layout._state.call_count
+                        worker["target"](*worker["args"])
+                        self.assertEqual(daemon.layout._state.call_count, reads)
+                        open_devices.assert_not_called()
+                    else:
+                        worker["target"](*worker["args"])
+                        open_devices.assert_called_once_with(*open_args)
+                        self.assertIs(daemon.input, open_devices.return_value)
+
+    def test_size_override_must_match_client_dimension_limits(self):
+        self.assertEqual(td.parse_size("1280x800"), (1280, 800))
+        parser = td.build_parser()
+        self.assertEqual(parser.parse_args(["--size", "1280x800"]).size, (1280, 800))
+        for value in ("1280", "1280x800x60", "0x800", "1280x4097", "xx"):
+            with self.subTest(value=value), redirect_stderr(StringIO()), \
+                    self.assertRaises(SystemExit):
+                parser.parse_args(["--size", value])
+
+    def test_frame_waiting_for_ack_is_discarded_on_reconnect(self):
+        daemon = td.Daemon.__new__(td.Daemon)
+        daemon.ack_cond = threading.Condition()
+        daemon.capture = object()
+        daemon.record_limit = None
+        daemon.client, daemon.client_synced = object(), True
+        daemon.sent, daemon.acked = daemon.MAX_IN_FLIGHT, 0
+        daemon.send = Mock()
+        daemon.stats = td.Stats()
+
+        def replace_client(_timeout):
+            daemon.client, daemon.client_synced = object(), False
+            daemon.sent = daemon.acked = 0
+
+        with patch.object(daemon.ack_cond, "wait", side_effect=replace_client):
+            daemon.on_record(daemon.capture, b"V", struct.pack("<QIB", 0, 0, 1))
+        daemon.send.assert_not_called()
+        self.assertFalse(daemon.client_synced)
+        self.assertEqual((daemon.sent, daemon.acked), (0, 0))
+        self.assertEqual(daemon.stats.frames, 0)
+
+    def test_unread_startup_records_time_out(self):
+        daemon = td.Daemon.__new__(td.Daemon)
+        daemon.args = SimpleNamespace(size=None, codec="h264")
+        daemon.lock = threading.RLock()
+        daemon.ack_cond = threading.Condition()
+        daemon.client = daemon.linger = daemon.capture = daemon.pointer = None
+        daemon.sprite = bytes(4 << 20)
+        daemon.SEND_TIMEOUT = 1
+        daemon.teardown = Mock()
+
+        with socket.socket() as listener, socket.socket() as peer:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen()
+            peer.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+            peer.connect(listener.getsockname())
+            conn, _ = listener.accept()
+            with conn:
+                peer.sendall(td.pack_msg("H", hello()))
+                worker = threading.Thread(target=daemon.handle_client,
+                                          args=(conn,), daemon=True)
+                worker.start()
+                worker.join(4)
+                self.assertFalse(worker.is_alive())
+        daemon.teardown.assert_called_once_with("startup failed")
+
+    def test_ack_from_replaced_client_does_not_touch_replacement_state(self):
+        args = td.build_parser().parse_args(["--no-input"])
+        with patch.object(td.Gio, "bus_get_sync", return_value=Mock()), \
+                patch.object(td, "Scrubber"):
+            daemon = td.Daemon(args)
+        old, replacement = Mock(), Mock()
+        daemon.capture = Mock(size=(2560, 1600))
+        daemon._load_sprite = Mock(return_value=None)
+
+        def read(_conn):
+            if daemon.client is None:
+                return "H", hello()
+            if daemon.client is old:
+                daemon.client = replacement
+                daemon.sent, daemon.acked = 3, 1
+                return "A", struct.pack("<QI", 0, 7)
+            raise ConnectionError
+
+        with patch.object(td, "read_msg", side_effect=read):
+            daemon.handle_client(old)
+        self.assertIs(daemon.client, replacement)
+        self.assertEqual((daemon.sent, daemon.acked), (3, 1))
+        self.assertEqual(daemon.stats.latency, [])
+        self.assertEqual(daemon.stats.held, [])
+        replacement.close.assert_not_called()
+
+    def test_idle_refinement_resumes_only_after_new_motion(self):
+        daemon = td.Daemon.__new__(td.Daemon)
+        daemon.args = SimpleNamespace(rc="vbr")
+        daemon.ack_cond = threading.Condition()
+        daemon.sent, daemon.client = 0, object()
+        daemon.capture = Mock()
+
+        def ticks():
+            for tick in range(25):
+                if tick in (3, 5, 7, 21):
+                    daemon.sent += 1
+                if tick == 20:
+                    self.assertEqual(daemon.capture.command.call_count, 3)
+                yield
+            raise InterruptedError
+
+        with patch.object(td.time, "sleep", side_effect=ticks()):
+            with self.assertRaises(InterruptedError):
+                daemon.idle_loop()
+        self.assertEqual(daemon.capture.command.call_count, 4)
+
+
+class AdbTest(unittest.TestCase):
+    def test_reverse_list_timeout_does_not_stop_polling(self):
+        adb = td.Adb(SimpleNamespace(port=7070), Mock())
+        adb._state = Mock(side_effect=["device"] * 3 + [InterruptedError])
+        adb.bring_up = Mock(return_value=True)
+        adb._adb = Mock(side_effect=[
+            subprocess.TimeoutExpired("adb", 10),
+            SimpleNamespace(returncode=0, stdout="usb tcp:7070 tcp:7070"),
+        ])
+        with patch.object(td.time, "sleep"), patch.object(td.log, "warning") as warn:
+            with self.assertRaises(InterruptedError):
+                adb.loop()
+        warn.assert_called_once()
+        self.assertEqual(adb._adb.call_count, 2)
+        adb.bring_up.assert_called_once()
+
+    def test_reverse_list_requires_the_tabdisplay_rule_and_limits_warnings(self):
+        adb = td.Adb(SimpleNamespace(port=7000), Mock())
+        adb._state = Mock(side_effect=["device"] * 5 + [InterruptedError])
+        adb.bring_up = Mock(return_value=True)
+        failed = SimpleNamespace(returncode=1, stdout="", stderr="offline")
+        adb._adb = Mock(side_effect=[
+            failed, failed, SimpleNamespace(returncode=0, stdout="usb tcp:7071 tcp:7000"),
+        ])
+        with patch.object(td.time, "sleep"), \
+                patch.object(td.time, "monotonic", side_effect=[0, 1]), \
+                patch.object(td.log, "warning") as warn, self.assertRaises(InterruptedError):
+            adb.loop()
+        warn.assert_called_once_with("adb reverse --list failed (exit %d): %s", 1, "offline")
+        self.assertEqual(adb.bring_up.call_count, 2)
 
 
 class StatsTest(unittest.TestCase):
