@@ -4,7 +4,7 @@ final class DisplayGeometry {
     record Panel(int width, int height, int dpi) { }
 
     static Panel panel(int width, int height, float physicalDpi, int densityDpi) {
-        int dpi = Float.isFinite(physicalDpi) && physicalDpi >= 1
+        int dpi = physicalDpi >= densityDpi / 2f && physicalDpi <= densityDpi * 2f
                 ? Math.round(physicalDpi) : densityDpi;
         return new Panel(Math.max(width, height) & ~1, Math.min(width, height) & ~1, dpi);
     }

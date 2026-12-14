@@ -14,6 +14,14 @@ public class DisplayGeometryTest {
     }
 
     @Test
+    public void ignoresPhysicalDpiOutsideHalfToTwiceTheLogicalDensity() {
+        assertEquals(320, DisplayGeometry.panel(1600, 2560, 150, 320).dpi());
+        assertEquals(320, DisplayGeometry.panel(1600, 2560, 650, 320).dpi());
+        assertEquals(160, DisplayGeometry.panel(1600, 2560, 160, 320).dpi());
+        assertEquals(640, DisplayGeometry.panel(1600, 2560, 640, 320).dpi());
+    }
+
+    @Test
     public void fitsAndCentersWideOrTallStreamsWithoutStretching() {
         assertEquals(new DisplayGeometry.Viewport(0, 40, 1282, 721),
                 DisplayGeometry.fit(1282, 801, 960, 540));
