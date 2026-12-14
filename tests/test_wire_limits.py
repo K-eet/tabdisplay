@@ -51,7 +51,7 @@ class WireLimitTest(unittest.TestCase):
 
     def test_same_size_reconnect_discards_oversized_p_frame_until_synced(self):
         daemon = self.new_daemon()
-        source = Mock(size=(1280, 800))
+        source = Mock(size=(1280, 800), codec="h264")
         daemon.capture, daemon.client = source, Mock()
         daemon.client_synced = True  # the previous connection was decoding
         body = bytes((8 << 20) + 1)
