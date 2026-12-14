@@ -63,6 +63,8 @@ log = logging.getLogger("tabdisplay")
 DEBUG = bool(os.environ.get("TABDISPLAY_DEBUG"))
 CODEC_IDS = {"h264": 0, "hevc": 1}
 CAPTURE_VIDEO = struct.Struct("<QIBQ")
+CAPTURE_PIPE_VERSION = "2"
+CAPTURE_PIPE_PREFIX = CAPTURE_PIPE_VERSION.encode("ascii") + b":"
 
 
 def recv_exact(sock, n):
@@ -360,7 +362,8 @@ class Capture:
                "--rc", self.args.rc,
                "--qp", str(self.args.qp),
                "--bitrate", str(self.args.bitrate),
-               "--maxrate", str(self.args.maxrate)]
+               "--maxrate", str(self.args.maxrate),
+               "--pipe-version", CAPTURE_PIPE_VERSION]
         log.info("starting %s", " ".join(cmd))
         self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE,
                                      stdout=subprocess.PIPE, bufsize=0)
@@ -370,6 +373,7 @@ class Capture:
 
     def _pump(self):
         out = self.proc.stdout
+        version_seen = False
         try:
             while True:
                 head = out.read(5)
@@ -381,13 +385,22 @@ class Capture:
                         raise EOFError
                     head += more
                 length = struct.unpack("<I", head[1:])[0]
+                if not version_seen and (head[:1] != b"E" or length not in
+                                         (len(CAPTURE_PIPE_PREFIX) + 4, len(CAPTURE_PIPE_PREFIX) + 5)):
+                    raise ValueError
                 body = bytearray()
                 while len(body) < length:
                     chunk = out.read(length - len(body))
                     if not chunk:
                         raise EOFError
                     body += chunk
-                if head[:1] == b"V":
+                if not version_seen:
+                    backend = bytes(body[len(CAPTURE_PIPE_PREFIX):])
+                    if not body.startswith(CAPTURE_PIPE_PREFIX) or backend not in (b"vaapi", b"x264"):
+                        raise ValueError
+                    version_seen = True
+                    self.on_record(self, b"E" + struct.pack("<I", len(backend)), backend)
+                elif head[:1] == b"V":
                     if len(body) < CAPTURE_VIDEO.size:
                         raise ValueError("short video record from tdcap")
                     captured_us = CAPTURE_VIDEO.unpack_from(body)[3]
@@ -396,10 +409,16 @@ class Capture:
                                    captured_us=captured_us)
                 else:
                     self.on_record(self, head, bytes(body))
-        except (EOFError, OSError, ValueError):
+        except (EOFError, OSError):
             pass
+        except ValueError:
+            log.error("incompatible or malformed tdcap stream (expected capture pipe version %s); "
+                      "update tabdisplayd and tdcap together", CAPTURE_PIPE_VERSION)
+            self.proc.kill()
         code = self.proc.wait()
         if not self.stopped:
+            if not version_seen:
+                log.warning("tdcap closed before negotiating capture pipe version %s", CAPTURE_PIPE_VERSION)
             log.warning("tdcap exited with status %s", code)
             self.on_exit(self)
 

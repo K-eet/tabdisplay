@@ -35,14 +35,15 @@ class CaptureOwnershipTest(unittest.TestCase):
         paused, resume = threading.Event(), threading.Event()
 
         def dispatch(*record, **kwargs):
-            paused.set()
-            resume.wait()
+            if record[1][:1] == b"V":
+                paused.set()
+                resume.wait()
             daemon.on_record(*record, **kwargs)
 
         retired = td.Capture(daemon.bus, daemon.args, 1280, 800, daemon.layout,
                              dispatch, daemon.on_capture_exit, codec="h264")
         keyframe = td.pack_msg("V", struct.pack("<QIBQ", 0, 0, 1, 0))
-        retired.proc = Mock(stdout=io.BytesIO(keyframe))
+        retired.proc = Mock(stdout=io.BytesIO(td.pack_msg("E", b"2:x264") + keyframe))
         daemon.capture, daemon.client = retired, Mock()
         pump = threading.Thread(target=retired._pump, daemon=True)
         pump.start()

@@ -40,11 +40,22 @@ class CaptureTest(unittest.TestCase):
                             ("codec", "unknown"), ("encoder", "unknown")):
             with self.subTest(flag=flag, value=value):
                 result = subprocess.run(
-                    [self.capture, "--node", "1", "--size", "1280x800",
+                    [self.capture, "--pipe-version", "2", "--node", "1", "--size", "1280x800",
                      "--" + flag, value], capture_output=True, text=True,
                     timeout=5)
                 self.assertEqual(result.returncode, 1)
                 self.assertIn("bad --" + flag, result.stderr)
+
+    def test_requires_explicit_supported_pipe_version_before_starting_capture(self):
+        for flags in ([], ["--pipe-version", "1"], ["--pipe-version", "3"]):
+            with self.subTest(flags=flags):
+                result = subprocess.run(
+                    [self.capture, "--node", "1", "--size", "1280x800", "--encoder", "x264", *flags],
+                    capture_output=True, timeout=5)
+                self.assertEqual(result.returncode, 1)
+                self.assertEqual(result.stdout, b"")
+                self.assertIn(b"incompatible capture pipe: expected --pipe-version 2", result.stderr)
+                self.assertNotIn(b"using x264 encoder", result.stderr)
 
     def test_cursor_bounds_video_layout_and_shutdown_wakeup(self):
         subprocess.run([self.checks], check=True, timeout=5)
@@ -81,7 +92,7 @@ class CaptureTest(unittest.TestCase):
         for args in (["--encoder", "vaapi"], ["--codec", "hevc"]):
             with self.subTest(args=args):
                 result = subprocess.run(
-                    [self.capture, "--node", "1", "--size", "1280x800",
+                    [self.capture, "--pipe-version", "2", "--node", "1", "--size", "1280x800",
                      "--device", self.missing_device, *args],
                     capture_output=True, text=True, timeout=5)
                 self.assertEqual(result.returncode, 1)
@@ -90,7 +101,7 @@ class CaptureTest(unittest.TestCase):
 
     def test_x264_rejects_hevc(self):
         result = subprocess.run(
-            [self.capture, "--node", "1", "--size", "1280x800",
+            [self.capture, "--pipe-version", "2", "--node", "1", "--size", "1280x800",
              "--encoder", "x264", "--codec", "hevc"],
             capture_output=True, text=True, timeout=5)
         self.assertEqual(result.returncode, 1)
@@ -100,7 +111,7 @@ class CaptureTest(unittest.TestCase):
         for mode in ("auto", "x264"):
             with self.subTest(mode=mode):
                 result = subprocess.run(
-                    [self.capture, "--node", "1", "--size", "129x128",
+                    [self.capture, "--pipe-version", "2", "--node", "1", "--size", "129x128",
                      "--device", self.missing_device, "--encoder", mode],
                     capture_output=True, text=True, timeout=5)
                 self.assertEqual(result.returncode, 1)

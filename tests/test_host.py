@@ -265,6 +265,34 @@ class DaemonTest(unittest.TestCase):
             self.assertEqual(command[command.index("--codec") + 1], expected)
             self.assertEqual(command[command.index("--encoder") + 1], "auto")
 
+    def test_daemon_requires_a_versioned_capture_helper_and_reports_early_exit(self):
+        args = td.build_parser().parse_args(["--no-input"])
+        proc = Mock(stdout=BytesIO(), **{"wait.return_value": 1})
+        with self.capture_handshake(args, proc) as (daemon, connect, popen):
+            connect(3, 0)
+            self.assertEqual(popen.call_args.args[0][-2:], ["--pipe-version", "2"])
+            with self.assertLogs("tabdisplay", "WARNING") as logs:
+                daemon.capture._pump()
+        self.assertIn("tdcap closed before negotiating capture pipe version 2", "\n".join(logs.output))
+
+    def test_capture_pump_rejects_legacy_or_mismatched_records_before_forwarding(self):
+        old_video = td.pack_msg("V", struct.pack("<QIB", 1, 0, 1) + b"\0\0\0\1old video")
+        streams = (old_video, td.pack_msg("E", b"x264") + old_video,
+                   td.pack_msg("E", b"1:x264") + old_video,
+                   b"V" + struct.pack("<I", 100_000))
+        for stream in streams:
+            with self.subTest(stream=stream):
+                capture = td.Capture(None, None, 128, 96, None, Mock(), Mock(), codec="h264")
+                child = Mock(stdout=BytesIO(stream))
+                child.wait.side_effect = lambda: -9 if child.kill.called else self.fail("waited for a live helper")
+                capture.proc = child
+                with self.assertLogs("tabdisplay", "ERROR") as logs:
+                    capture._pump()
+                self.assertIn("expected capture pipe version 2", "\n".join(logs.output))
+                child.kill.assert_called_once_with()
+                capture.on_record.assert_not_called()
+                capture.on_exit.assert_called_once_with(capture)
+
     def test_forced_x264_starts_h264_when_tablet_offers_both_codecs(self):
         args = td.build_parser().parse_args(["--no-input", "--encoder", "x264"])
         args.codec = "hevc"
@@ -457,7 +485,7 @@ class DaemonTest(unittest.TestCase):
         daemon.capture_times[200] = 150
         capture = td.Capture(daemon.bus, args, 2560, 1600, daemon.layout,
                              daemon.on_record, Mock(), codec="h264")
-        capture.proc = Mock(stdout=BytesIO(b"".join(frames)))
+        capture.proc = Mock(stdout=BytesIO(td.pack_msg("E", b"2:x264") + b"".join(frames)))
         capture.proc.wait.return_value = 0
         daemon.capture = capture
 
@@ -478,6 +506,7 @@ class DaemonTest(unittest.TestCase):
             td.pack_msg("V", struct.pack("<QIB", ts, 5, 1) + b"annex-b") for ts, _ in records
         ])
         self.assertEqual([call.args[0] for call in daemon.on_video_ack.call_args_list], [101, 0, 99, 0, 0, 0])
+        self.assertEqual(capture.backend, "x264")
 
     def test_idle_refinement_resumes_only_after_new_motion(self):
         daemon = td.Daemon.__new__(td.Daemon)

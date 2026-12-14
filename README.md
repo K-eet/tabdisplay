@@ -201,6 +201,9 @@ internal capture pipe are defined in `host/tdcap.c`. Wire payloads are limited
 to 8 MiB in either direction. Daemon and app must be the same version; a
 mismatch is refused at the hello.
 
+Build and install `tdcap` and `tabdisplayd.py` together. Their internal pipe
+version is checked separately from the tablet wire version.
+
 For a wire change, bump `VERSION` in `host/tabdisplayd.py` and `Wire.java`,
 rebuild the daemon and app together, then reinstall the APK.
 
