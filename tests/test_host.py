@@ -1,5 +1,4 @@
 """Tests for host/tabdisplayd.py that need neither a tablet nor mutter."""
-import argparse
 import os
 import socket
 import struct
@@ -7,6 +6,8 @@ import subprocess
 import sys
 import threading
 import unittest
+from contextlib import redirect_stderr
+from io import StringIO
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -163,9 +164,12 @@ class LayoutKeyTest(unittest.TestCase):
 class DaemonTest(unittest.TestCase):
     def test_size_override_must_match_client_dimension_limits(self):
         self.assertEqual(td.parse_size("1280x800"), (1280, 800))
+        parser = td.build_parser()
+        self.assertEqual(parser.parse_args(["--size", "1280x800"]).size, (1280, 800))
         for value in ("1280", "1280x800x60", "0x800", "1280x4097", "xx"):
-            with self.subTest(value=value), self.assertRaises(argparse.ArgumentTypeError):
-                td.parse_size(value)
+            with self.subTest(value=value), redirect_stderr(StringIO()), \
+                    self.assertRaises(SystemExit):
+                parser.parse_args(["--size", value])
 
     def test_frame_waiting_for_ack_is_discarded_on_reconnect(self):
         daemon = td.Daemon.__new__(td.Daemon)
@@ -263,7 +267,7 @@ class DaemonTest(unittest.TestCase):
 
 class AdbTest(unittest.TestCase):
     def test_reverse_list_timeout_does_not_stop_polling(self):
-        adb = td.Adb(None, Mock())
+        adb = td.Adb(SimpleNamespace(port=7070), Mock())
         adb._state = Mock(side_effect=["device"] * 3 + [InterruptedError])
         adb.bring_up = Mock(return_value=True)
         adb._adb = Mock(side_effect=[
@@ -276,6 +280,21 @@ class AdbTest(unittest.TestCase):
         warn.assert_called_once()
         self.assertEqual(adb._adb.call_count, 2)
         adb.bring_up.assert_called_once()
+
+    def test_reverse_list_requires_the_tabdisplay_rule_and_limits_warnings(self):
+        adb = td.Adb(SimpleNamespace(port=7000), Mock())
+        adb._state = Mock(side_effect=["device"] * 5 + [InterruptedError])
+        adb.bring_up = Mock(return_value=True)
+        failed = SimpleNamespace(returncode=1, stdout="", stderr="offline")
+        adb._adb = Mock(side_effect=[
+            failed, failed, SimpleNamespace(returncode=0, stdout="usb tcp:7071 tcp:7000"),
+        ])
+        with patch.object(td.time, "sleep"), \
+                patch.object(td.time, "monotonic", side_effect=[0, 1]), \
+                patch.object(td.log, "warning") as warn, self.assertRaises(InterruptedError):
+            adb.loop()
+        warn.assert_called_once_with("adb reverse --list failed (exit %d): %s", 1, "offline")
+        self.assertEqual(adb.bring_up.call_count, 2)
 
 
 class StatsTest(unittest.TestCase):

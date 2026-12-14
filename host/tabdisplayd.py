@@ -82,13 +82,17 @@ def pack_msg(kind, payload=b""):
     return kind.encode() + struct.pack("<I", len(payload)) + payload
 
 
+def valid_size(width, height):
+    return 128 <= width <= 4096 and 128 <= height <= 4096
+
+
 def parse_hello(payload):
     if len(payload) < 22 or payload[:4] != b"TABD":
         raise ConnectionError("not a tabdisplay client")
     version, width, height, dpi, codecs = struct.unpack("<HIIII", payload[4:22])
     if version != VERSION:
         raise ConnectionError(f"client speaks v{version}, daemon v{VERSION}")
-    if not (128 <= width <= 4096 and 128 <= height <= 4096):
+    if not valid_size(width, height):
         raise ConnectionError(f"implausible size {width}x{height}")
     return width, height, dpi, codecs
 
@@ -872,6 +876,7 @@ class Adb:
     def loop(self):
         up = False
         fails = 0
+        next_reverse_warning = 0
         while True:
             state = self._state()
             if state == "device":
@@ -881,8 +886,16 @@ class Adb:
                         up = self.bring_up()
                     else:
                         rules = self._adb("reverse", "--list")
-                        if rules.returncode == 0 and not rules.stdout.strip():
-                            up = False  # adbd restarted: rules are gone
+                        if rules.returncode:
+                            now = time.monotonic()
+                            if now >= next_reverse_warning:
+                                log.warning("adb reverse --list failed (exit %d): %s",
+                                            rules.returncode, rules.stderr.strip())
+                                next_reverse_warning = now + 10
+                        elif not any(line.split()[-2:] ==
+                                     ["tcp:7070", f"tcp:{self.args.port}"]
+                                     for line in rules.stdout.splitlines()):
+                            up = False
                             continue
                 except (subprocess.TimeoutExpired, OSError) as exc:
                     log.warning("could not check or set up adb reverse: %s", exc)
@@ -905,7 +918,7 @@ class Adb:
 def parse_size(value):
     try:
         w, h = (int(n) for n in value.split("x"))
-        if 128 <= w <= 4096 and 128 <= h <= 4096:
+        if valid_size(w, h):
             return w, h
     except ValueError:
         pass
