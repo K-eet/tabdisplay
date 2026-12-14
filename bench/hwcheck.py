@@ -39,11 +39,20 @@ ACTIVITY = APP + "/.DisplayActivity"
 RECORD_HEADER = struct.Struct("<cI")
 ACK_LATENCY = "dequeue_to_decoder_release_ack_ms"
 PNG_HEADER = b"\x89PNG\r\n\x1a\n"
+ACK_STATS = r"dequeue->ack ms: p50 (?!0\.0 )\d+\.\d"
+KEYFRAME_RECEIVED = "first frame is a keyframe: True"
+DMABUF_FORMAT = r"tdcap: format .* modifier 0x[0-9a-f]+"
+CAPTURE_FORMAT = r"tdcap: format .*"
+CAPTURE_COUNT = r"tdcap: captured [1-9]\d* dropped "
+STALL_TIMEOUT = r"send failed: .*?(?:Resource temporarily unavailable|timed out)"
+COMMAND_OK = r"(?m)^hwcheck: command exit 0$"
 CHARGER_API = "34"
 CHARGER_CHECK = "charger-disconnect-api34"
 MOTION_WINDOW = "hwcheck: motion window "
 CONNECTION = "hwcheck: accepted connection "
 DECODER_ACK = "hwcheck: first decoder ACK on connection "
+USB_RECOVERY = (r"tablet unplugged", r"removing the virtual monitor \(tablet unplugged\)",
+                r"tablet is up: adb reverse armed", DECODER_ACK)
 STREAM_ACK = "hwcheck: decoder ACK on connection "
 CONNECTION_EVENT = rf"{CONNECTION}(?P<accepted>\d+)\b|{DECODER_ACK}(?P<ack>\d+)\b"
 CONNECT_TIMEOUT_S = 25
@@ -160,6 +169,7 @@ class CheckOutcome:
     attempts: list[dict] = field(default_factory=list)
     tablet: dict | None = None
     stream_evidence: list[dict] = field(default_factory=list)
+    log_observations: list[dict] = field(default_factory=list)
     evidence_sha256: str | None = None
 
     def to_dict(self):
@@ -231,6 +241,7 @@ ATTEMPT_SCHEMA = dict(
     identity=dict(host=str, gpu=validate_gpu, commit=optional(str), tablet_serial=optional(str), backend=[str]),
     tablet=TABLET_SCHEMA,
     stream_evidence=[dict(log=str, peer=str, start=int, end=int, cutoff=int, frames=int)],
+    log_observations=[dict(log=str, length=int, sha256=str)],
     evidence_sha256=optional(str),
 )
 OUTCOME_SCHEMA = dict(number=int, id=str, attempts=[ATTEMPT_SCHEMA], **ATTEMPT_SCHEMA)
@@ -255,7 +266,7 @@ class RunReport:
                 for group in ("tablet_stats", "synthetic_stats"):
                     item[group] = [StatsSample.from_dict(sample) for sample in item[group]]
                 outcomes.append(CheckOutcome(**item))
-        except (KeyError, TypeError, ValueError, ArithmeticError, OSError, RuntimeError) as exc:
+        except (KeyError, TypeError, ValueError, ArithmeticError, OSError, RuntimeError, SyntaxError) as exc:
             raise ValueError("Incompatible report schema; start a new report.") from exc
         return cls(data["machine_facts"], data["artifacts_dir"], outcomes, data["service_restore_errors"])
 
@@ -266,7 +277,7 @@ class RunReport:
             try:
                 outcome.evidence_sha256 = verify_pass_evidence(
                     spec, attempt_snapshot(outcome.to_dict()), Path(self.artifacts_dir))
-            except (OSError, ValueError, KeyError, TypeError, ArithmeticError, RuntimeError) as exc:
+            except (OSError, ValueError, KeyError, TypeError, ArithmeticError, RuntimeError, SyntaxError) as exc:
                 outcome.status, outcome.detail = "fail", f"Could not preserve pass evidence: {exc}"
         attempt = attempt_snapshot(outcome.to_dict())
         outcome.attempts = [*(existing.attempts if existing else []), attempt]
@@ -338,8 +349,6 @@ def validate_saved_pass(spec, attempt, facts, identity, root):
         serial = identity["tablet_serial"]
         if not serial or provenance["tablet_serial"] != serial or (attempt["tablet"] or {}).get("serial") != serial:
             raise ValueError("pass is from a different tablet")
-        if spec.id == CHARGER_CHECK and facts["tablet"]["api"] != CHARGER_API:
-            raise ValueError("charger check requires Android API 34")
     if attempt["evidence_sha256"] != verify_pass_evidence(spec, attempt, root):
         raise ValueError("pass evidence changed since recording")
 
@@ -363,7 +372,7 @@ def verify_pass_evidence(spec, attempt, root):
         raise ValueError("charger check requires Android API 34")
     if spec.benchmark:
         validate_saved_benchmark(attempt["measurements"], artifacts)
-    files = {}
+    logs = {}
     digests = {}
     root = root.resolve()
     for item in sorted(artifacts):
@@ -376,16 +385,26 @@ def verify_pass_evidence(spec, attempt, root):
             if not header or (item in screenshots and header != PNG_HEADER):
                 raise ValueError(f"empty or invalid evidence file: {item}")
             digest = hashlib.sha256(header)
+            raw = [header] if name.suffix == ".log" or name.name == "saved-layout.json" else None
             for chunk in iter(lambda: stream.read(65536), b""):
                 digest.update(chunk)
-        files[item] = path
+                if raw is not None:
+                    raw.append(chunk)
+        if raw is not None:
+            logs[item] = decode_log(b"".join(raw))
         digests[item] = digest.hexdigest()
     if spec.backends:
-        observed = {match[1].lower() for path in files.values() if path.name in spec.logs
-                    for match in ENCODER_LOG.finditer(read_log(path))}
+        observed = {match[1].lower() for item, content in logs.items() if Path(item).name in spec.logs
+                    for match in ENCODER_LOG.finditer(content)}
         if not set(spec.backends).issubset(observed):
             raise ValueError("pass logs are missing the required encoder")
-    verify_saved_streams(spec, attempt["stream_evidence"], files)
+    verify_saved_streams(spec, attempt["stream_evidence"], logs)
+    verify_log_conditions(spec, attempt, logs)
+    for observation in attempt["log_observations"]:
+        text = logs[observation["log"]]
+        length = observation["length"]
+        require(0 < length <= len(text) and log_digest(text[:length]) == observation["sha256"],
+                f"Observed evidence changed in {observation['log']}")
     snapshot = {key: value for key, value in attempt.items() if key != "evidence_sha256"}
     return hashlib.sha256(json.dumps([spec.id, spec.number, snapshot, digests],
                                      sort_keys=True, allow_nan=False).encode()).hexdigest()
@@ -401,6 +420,7 @@ def validate_sample_ranges(sample):
 
 
 def validate_cpu(cpu):
+    # This is a finite/non-negative check, not an estimate of host capacity.
     for seconds in cpu.values():
         numeric(seconds)
         if seconds < 0:
@@ -476,9 +496,16 @@ def requested_checks(only, first):
             and (only is None or spec.number in only)]
 
 
-def selected_checks(only, first, outcomes):
-    complete = {item.id for item in outcomes if item.status == "pass"}
-    return [spec for spec in requested_checks(only, first) if spec.id not in complete]
+def current_statuses(outcomes, facts):
+    tablet = facts.get("tablet")
+    tablet_checks = {spec.id for spec in CHECKS if spec.requires_tablet}
+    return {item.id: item.status for item in outcomes
+            if item.id not in tablet_checks or item.tablet == tablet}
+
+
+def selected_checks(only, first, outcomes, facts):
+    statuses = current_statuses(outcomes, facts)
+    return [spec for spec in requested_checks(only, first) if statuses.get(spec.id) != "pass"]
 
 
 class QuitRun(Exception):
@@ -610,8 +637,9 @@ def validate_resume(saved, current):
         raise ValueError("Cannot verify the revision for resume: missing git dirty state.")
     reject_dirty_resume(saved)
     reject_dirty_resume(current)
-    if not previous["tablet_serial"]:
-        saved["tablet"] = current["tablet"]
+    for key in ("os", "kernel", "cpu", "gnome_shell", "session_type"):
+        if saved[key] != current[key]:
+            raise ValueError(f"Cannot resume on a changed host: {key} does not match the saved report.")
 
 
 def reject_dirty_resume(facts):
@@ -666,6 +694,7 @@ class CheckSession:
         self.screenshots = []
         self.measurements = {}
         self.stream_evidence = []
+        self.log_observations = []
         self.facts = facts
         self.daemon_logs = {}
         self.daemon_processes = {}
@@ -693,8 +722,15 @@ class CheckSession:
 
     def command(self, name, *args, cwd=ROOT, timeout=15):
         result = self.runner.command(*args, cwd=cwd, timeout=timeout)
-        (self.directory / f"{name}.log").write_bytes(result.stdout + result.stderr)
+        path = self.directory / f"{name}.log"
+        raw = result.stdout + result.stderr + f"\nhwcheck: command exit {result.returncode}\n".encode()
+        path.write_bytes(raw)
+        self.remember_log(path, decode_log(raw))
         return result
+
+    def observe(self, name, event):
+        with (self.directory / f"{name}.log").open("a") as stream:
+            stream.write(f"hwcheck: {event}\n")
 
     def adb(self, name, *args, **kwargs):
         self.tablet()
@@ -740,11 +776,18 @@ class CheckSession:
         self.stream_evidence.append(dict(log=str(log.relative_to(self.directory.parent)), peer=peer,
                                          start=start, end=end, cutoff=cutoff, frames=frames))
 
+    def remember_log(self, log, text):
+        if text:
+            self.log_observations.append(dict(log=str(log.relative_to(self.directory.parent)),
+                                              length=len(text), sha256=log_digest(text)))
+
     def wait(self, log, pattern, offset=0, timeout=20, process=None):
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
-            match = re.search(pattern, read_log(log)[offset:])
+            text = read_log(log)
+            match = re.search(pattern, text[offset:])
             if match:
+                self.remember_log(log, text[:offset + match.end()])
                 return match
             if process is not None and process.poll() is not None:
                 break
@@ -753,7 +796,15 @@ class CheckSession:
 
 
 def read_log(path):
-    return path.read_text(errors="replace")
+    return decode_log(path.read_bytes())
+
+
+def decode_log(raw):
+    return raw.decode(errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+
+
+def log_digest(text):
+    return hashlib.sha256(text.encode()).hexdigest()
 
 
 def require(condition, detail):
@@ -985,7 +1036,7 @@ def trace_daemon(mode, directory):
 
 
 def wait_stream(ctx, log, offset=0):
-    return ctx.wait(log, r"dequeue->ack ms: p50 (?!0\.0 )\d+\.\d", offset, timeout=25)
+    return ctx.wait(log, ACK_STATS, offset, timeout=25)
 
 
 def wait_connected_stream(ctx, log, offset=0, previous=None):
@@ -1023,13 +1074,13 @@ def hevc_refusal_event():
     return rf"rejected connection: no common video codec \(tablet mask 0x{mask:x}; x264: h264\)"
 
 
-def verify_saved_streams(spec, proofs, files):
+def verify_saved_streams(spec, proofs, logs):
     witnessed_refusal = False
     codecs = {}
     boundaries = {}
     for proof in proofs:
-        log = files[proof["log"]]
-        text = read_log(log)
+        log = Path(proof["log"])
+        text = logs[proof["log"]]
         peer, start, end, cutoff, frames = (proof[key] for key in ("peer", "start", "end", "cutoff", "frames"))
         if not (re.fullmatch(r"[1-9]\d*", peer) and 0 <= start <= end <= len(text) and cutoff > 0 and frames > 0):
             raise ValueError("invalid stream evidence boundary")
@@ -1054,10 +1105,87 @@ def verify_saved_streams(spec, proofs, files):
             raise ValueError(f"missing post-prompt stream evidence from {label}")
     if spec.id == "tablet-decode-codecs":
         for codec, label in (("h264", "H.264"), ("hevc", "HEVC")):
-            path, = (path for path in files.values() if path.name == f"{codec}-logcat.log")
             host, peer = codecs[f"{codec}.log"]
-            require(codec_trial_tuned(codec, label, host, read_log(path), peer),
+            require(codec_trial_tuned(codec, label, host, named_log(logs, f"{codec}-logcat.log"), peer),
                     f"Low-latency configuration not confirmed for {label}")
+
+
+def named_log(logs, label):
+    text, = (content for name, content in logs.items() if Path(name).name == label)
+    return text
+
+
+KEYFRAME_LOG = (COMMAND_OK, KEYFRAME_RECEIVED)
+LOG_CONDITIONS = {
+    "repeated-eof": {"daemon.log": ("holding its body read", ACK_STATS),
+                     **dict.fromkeys(("idle-peer-1.log", "idle-peer-2.log", "recovery-peer.log"), KEYFRAME_LOG)},
+    "clean-shutdown": {"peer.log": KEYFRAME_LOG, "tdcap-processes.log": (r"(?m)^hwcheck: command exit 1$",),
+                       "pipewire-nodes.log": (COMMAND_OK,)},
+    "codecs-dmabuf": {**dict.fromkeys(("h264.log", "hevc.log"), (DMABUF_FORMAT, "using VAAPI encoder")),
+                     **dict.fromkeys(("h264-peer.log", "hevc-peer.log"), KEYFRAME_LOG)},
+    "reconnect-resize": {"daemon.log": (DECODER_ACK,), "changed-size.log": (
+        r"removing the virtual monitor \(tablet size changed\)", r"starting .* --size \d+x\d+ "),
+        "original-size-peer.log": KEYFRAME_LOG, "changed-size-peer.log": KEYFRAME_LOG, "tablet-recovery.log": (ACK_STATS,)},
+    "idle-and-stalled-write": {"stall.log": (STALL_TIMEOUT,), "stalled-write-recovery.log": KEYFRAME_LOG},
+    "hotplug-layout": {"daemon.log": ("remembered layout:", *USB_RECOVERY)},
+    "input-mapping": {"startup.log": ("touch and pen devices created",),
+                      "late.log": ("virtual monitor did not appear in the layout", "touch and pen devices created")},
+    "adb-reverse-recovery": {"daemon.log": USB_RECOVERY,
+                             "reverse-list.log": (COMMAND_OK, rf"(?m)\b{ADB_PORT}[ \t]+{ADB_PORT}[ \t]*$")},
+    "build-install-together": {**dict.fromkeys(("host-build.log", "apk-build.log", "apk-install.log"), (COMMAND_OK,)),
+                               "daemon.log": (ACK_STATS,)},
+    "version-mismatch": {"daemon.log": ("rejected connection: client speaks v4, daemon v5",),
+                         "v5-recovery.log": KEYFRAME_LOG, "v4-rejection.log": (COMMAND_OK, "host speaks v4"),
+                         "v5-android-recovery.log": (ACK_STATS,),
+                         "version-sockets.log": ("hwcheck: v4 peer closed", "hwcheck: v4 host closed")},
+    "decoder-buffer-limit": {"decoder-limit-logcat.log": (COMMAND_OK, r"bad message length 8388609\b"),
+                             "decoder-sockets.log": ("hwcheck: source keyframe received", "hwcheck: near-limit ACK received",
+                                                     "hwcheck: oversized peer closed", "hwcheck: recovery ACK received")},
+    CHARGER_CHECK: {"daemon.log": (ACK_STATS, "tablet disconnected"),
+                    "android-api.log": (COMMAND_OK, rf"(?m)^{CHARGER_API}$"),
+                    "charger-logcat.log": (COMMAND_OK, "power disconnected; closing")},
+    "motion-benchmark": {"vaapi.log": (ACK_STATS, "using VAAPI encoder"), "x264.log": (ACK_STATS, "using x264 encoder"),
+                         "vaapi-motion.log": (COMMAND_OK,), "x264-motion.log": (COMMAND_OK,)},
+    "shm-x264": {"shm-x264.log": (CAPTURE_FORMAT, CAPTURE_COUNT, ACK_STATS)},
+    "hevc-refusal": {"hevc-socket.log": ("hwcheck: HEVC-only peer closed",)},
+}
+
+
+def verify_log_conditions(spec, attempt, logs):
+    for label, patterns in LOG_CONDITIONS.get(spec.id, {}).items():
+        text = named_log(logs, label)
+        require(all(re.search(pattern, text) for pattern in patterns), f"Missing pass evidence in {label}")
+    if spec.id == "clean-shutdown":
+        text = named_log(logs, "daemon.log")
+        started = re.search(r"starting .*tdcap --node (\d+) ", text)
+        require(started and clean_capture_shutdown(text), "No clean tdcap exit before kill fallback")
+        require_no_capture_node(named_log(logs, "pipewire-nodes.log"), started[1])
+    if spec.id == "repeated-eof":
+        text = named_log(logs, "daemon.log")
+        require(text.count("tdcap exit after EOF: 0") >= 4 and "kill fallback" not in text,
+                "Missing clean idle or mid-write EOFs")
+    if spec.id == "reconnect-resize":
+        text = named_log(logs, "daemon.log")
+        sizes = re.findall(r"tablet connected: (\d+x\d+)", text)
+        require(len(sizes) >= 2 and len(set(sizes)) == 1 and len(re.findall(r"starting .*tdcap ", text)) == 1,
+                "Missing same-size reconnect on the original capture")
+    if spec.id == "hotplug-layout":
+        text = named_log(logs, "daemon.log")
+        applied = re.findall(r"layout applied: (\[.*\])", text.split("tablet unplugged")[-1])
+        saved = json.loads(named_log(logs, "saved-layout.json"))
+        require(any(layout_matches(saved, ast.literal_eval(layout)) for layout in applied),
+                "Restored layout differs from the saved layout")
+    if spec.id == CHARGER_CHECK:
+        require_clean_android_exit(named_log(logs, "charger-logcat.log"))
+    if spec.benchmark:
+        for backend in ("vaapi", "x264"):
+            trial = attempt["measurements"][backend]
+            path = trial["windows"][0]["stats"]["log_path"]
+            start, end = trial["workload"]["start"], trial["workload"]["end"]
+            require(recorded_motion_windows(logs[path], start, end, path) == trial["windows"],
+                    f"{backend} motion windows differ from the recorded measurements")
+            require(motion_bounds(named_log(logs, f"{backend}-motion.log")) == (start, end),
+                    f"{backend} workload differs from the recorded measurements")
 
 
 def verify_stream(ctx, log, peer, *, frames=1):
@@ -1125,7 +1253,7 @@ def fakeclient_command(seconds, size):
 def fakeclient(ctx, label, seconds="5", size="2560x1600"):
     output = success(ctx.command(label, *fakeclient_command(seconds, size), timeout=25),
                      f"Fake client failed; see {label}.log")
-    require("first frame is a keyframe: True" in output, "Fake client did not receive a keyframe")
+    require(KEYFRAME_RECEIVED in output, "Fake client did not receive a keyframe")
 
 
 def trace_motion():
@@ -1151,8 +1279,12 @@ def motion(ctx, label, seconds):
     result = ctx.command(label, PYTHON, str(Path(__file__).resolve()), "_trace_motion", "meta", str(seconds),
                          timeout=seconds + 15)
     out = success(result, "Motion benchmark failed")
-    bounds = re.search(r"^hwcheck: workload ([\d.]+) ([\d.]+)$", out, re.MULTILINE)
-    require(bounds and b"no monitor matched" not in result.stderr,
+    return motion_bounds(out + "\n" + result.stderr.decode(errors="replace"))
+
+
+def motion_bounds(text):
+    bounds = re.search(r"^hwcheck: workload ([\d.]+) ([\d.]+)$", text, re.MULTILINE)
+    require(bounds and "no monitor matched" not in text,
             "Motion benchmark did not render on the virtual monitor")
     start, end = map(float, bounds.groups())
     require(end > start, "Motion benchmark rendered no sustained workload")
@@ -1248,6 +1380,11 @@ def clean_capture_shutdown(log):
     return "tdcap exit after EOF: 0" in log and "tdcap kill fallback" not in log
 
 
+def require_no_capture_node(nodes, node):
+    require(not re.search(rf'^\s*id {node},|(?:node|media)\.name = "tabdisplay"', nodes, re.M),
+            "The capture PipeWire node is still present")
+
+
 def check_clean_shutdown(ctx):
     with ctx.daemon(local=True, trace="shutdown") as log:
         fakeclient(ctx, "peer")
@@ -1255,12 +1392,8 @@ def check_clean_shutdown(ctx):
     require(clean_capture_shutdown(read_log(log)), "No clean tdcap exit before kill fallback")
     require(ctx.command("tdcap-processes", "pgrep", "-x", "tdcap").returncode == 1,
             "tdcap is still running or pgrep failed")
-    with (ctx.directory / "tdcap-processes.log").open("a") as stream:
-        stream.write("pgrep -x tdcap: exit 1 (no process)\n")
     nodes = success(ctx.command("pipewire-nodes", "pw-cli", "ls", "Node"), "Could not list PipeWire nodes")
-    node = started.group(1)
-    require(not re.search(rf"^\s*id {node},|(?:node|media)\.name = \"tabdisplay\"", nodes, re.M),
-            "The capture PipeWire node is still present")
+    require_no_capture_node(nodes, started[1])
     return "tdcap exited with status 0 before fallback; no tdcap process or capture node remains."
 
 
@@ -1269,7 +1402,7 @@ def check_codecs_dmabuf(ctx):
         with ctx.daemon(codec, "--codec", codec, "--encoder", "vaapi", local=True) as log:
             fakeclient(ctx, f"{codec}-peer")
             ctx.wait(log, r"tdcap: using VAAPI encoder", timeout=5)
-            ctx.wait(log, r"tdcap: format .* modifier 0x[0-9a-f]+", timeout=5)
+            ctx.wait(log, DMABUF_FORMAT, timeout=5)
     return "H.264 and HEVC negotiated DRM modifiers and each delivered a keyframe."
 
 
@@ -1332,7 +1465,7 @@ def check_idle_stall(ctx):
     with ctx.daemon("stall", local=True, trace="stalled-write") as log:
         with connect_peer(receive_buffer=1024) as peer:
             peer.sendall(hello())
-            ctx.wait(log, r"send failed: .*?(?:Resource temporarily unavailable|timed out)", timeout=20)
+            ctx.wait(log, STALL_TIMEOUT, timeout=20)
         fakeclient(ctx, "stalled-write-recovery")
     return "Tablet stayed connected for 30 seconds idle; a non-reading peer timed out and a new peer recovered."
 
@@ -1435,6 +1568,7 @@ def check_versions(ctx):
         with connect_peer() as peer:
             peer.sendall(hello(version=4))
             require(peer.recv(1) == b"", "v5 host did not close the v4 connection")
+        ctx.observe("version-sockets", "v4 peer closed")
         ctx.wait(log, "rejected connection: client speaks v4, daemon v5")
         fakeclient(ctx, "v5-recovery")
     ctx.tablet()
@@ -1444,6 +1578,7 @@ def check_versions(ctx):
         with accepted_tablet(listener) as (peer, _stream):
             peer.sendall(config(4, 1280, 720))
             require(peer.recv(1) == b"", "v5 Android did not close after the v4 config")
+            ctx.observe("version-sockets", "v4 host closed")
 
     serve_tablet(ctx, "v4-stub", version_four)
     require("host speaks v4" in logcat(ctx, "v4-rejection", since), "Android v4 rejection was not logged")
@@ -1556,6 +1691,7 @@ def check_decoder_limit(ctx):
     ctx.tablet()
     with ctx.daemon("source-keyframe", local=True):
         frame = first_keyframe()
+        ctx.observe("decoder-sockets", "source keyframe received")
     padded = padded_keyframe(frame)
     version, limit = daemon_module().VERSION, daemon_module().MAX_MSG
     since = tablet_time(ctx, "buffer-clock")
@@ -1568,14 +1704,17 @@ def check_decoder_limit(ctx):
                 peer.sendall(record(b"V", padded))
                 wait_ack(stream, frame[:8])
                 near_ok = True
+                ctx.observe("decoder-sockets", "near-limit ACK received")
             except OSError as exc:
                 ctx.say(f"No ACK for the near-limit access unit: {exc}")
         with accepted_tablet(listener) as (peer, _stream):
             peer.sendall(config(version, 1280, 720) + RECORD_HEADER.pack(b"V", limit + 1))
             require(peer.recv(1) == b"", "Android did not close the over-limit connection")
+            ctx.observe("decoder-sockets", "oversized peer closed")
         with accepted_tablet(listener) as (peer, stream):
             peer.sendall(config(version, 1280, 720) + record(b"V", frame))
             wait_ack(stream, frame[:8])
+            ctx.observe("decoder-sockets", "recovery ACK received")
         return near_ok
 
     near_ok = serve_tablet(ctx, "buffer-test", exercise)
@@ -1625,17 +1764,21 @@ def motion_samples(log, start, end):
     return windows
 
 
+def recorded_motion_windows(text, start, end, path):
+    windows = motion_samples(text, start, end)
+    for window in windows:
+        if window["stats"]:
+            window["stats"] = {**window["stats"], "log_path": path}
+    return windows
+
+
 def motion_trial(ctx, backend):
     with ctx.daemon(backend, "--encoder", backend, trace="motion") as log:
         wait_stream(ctx, log)
         expected = "VAAPI" if backend == "vaapi" else backend
         ctx.wait(log, f"tdcap: using {expected} encoder")
         start, end = motion(ctx, f"{backend}-motion", MOTION_DURATION_S)
-        windows = motion_samples(read_log(log), start, end)
-    for window in windows:
-        if window["stats"]:
-            window["stats"] = {**window["stats"],
-                               "log_path": str(log.relative_to(log.parent.parent))}
+        windows = recorded_motion_windows(read_log(log), start, end, str(log.relative_to(log.parent.parent)))
     samples = [StatsSample.from_dict(window["stats"]) for window in windows if window["stats"]]
     measurement = ctx.measurements[backend]
     measurement.update(workload={"start": start, "end": end}, complete_windows=len(windows),
@@ -1691,8 +1834,8 @@ def check_motion(ctx):
 def check_shm_x264(ctx):
     with ctx.daemon("shm-x264", "--encoder", "x264") as log:
         ctx.wait(log, r"tdcap: using x264 encoder")
-        ctx.wait(log, r"tdcap: format .*")
-        ctx.wait(log, r"tdcap: captured [1-9]\d* dropped ")
+        ctx.wait(log, CAPTURE_FORMAT)
+        ctx.wait(log, CAPTURE_COUNT)
         wait_stream(ctx, log)
     return ("Mutter/PipeWire supplied frames to x264 and the tablet acknowledged decoding. "
             "tdcap's x264 path only accepts shared-memory buffers (MemFd or MemPtr).")
@@ -1718,6 +1861,7 @@ def check_hevc_refusal(ctx):
         with connect_peer(port=PORT) as peer:
             peer.sendall(hello(codecs=hevc_mask))
             require(peer.recv(1) == b"", "The daemon did not close the synthetic HEVC-only connection")
+        ctx.observe("hevc-socket", "HEVC-only peer closed")
         ctx.wait(log, hevc_refusal_event(), offset)
         ctx.ready("Move a window on the tablet display to generate fresh frames on the original connection.")
         verify_stream(ctx, log, peer_id, frames=2)
@@ -1805,7 +1949,7 @@ def run_check(ctx):
         [str(path.relative_to(ctx.directory.parent)) for path in files
          if path.name != "hold-pipe" and (status != "pass" or path.stat().st_size)],
         ctx.screenshots, samples["tablet"], samples["fakeclient"], ctx.measurements, identity,
-        tablet=facts["tablet"], stream_evidence=ctx.stream_evidence,
+        tablet=facts["tablet"], stream_evidence=ctx.stream_evidence, log_observations=ctx.log_observations,
     )
 
 
@@ -1857,7 +2001,7 @@ def list_checks(say):
 
 
 def summarize(report, requested, say):
-    statuses = {item.id: item.status for item in report.outcomes}
+    statuses = current_statuses(report.outcomes, report.machine_facts)
     selected = [statuses.get(spec.id) for spec in requested]
     remaining = sum(statuses.get(spec.id) != "pass" for spec in CHECKS)
     say(f"Selected checks: {selected.count('pass')} passed, {selected.count('fail')} failed, "
@@ -1890,10 +2034,11 @@ def main(argv=None, runner=None, ask=input, say=print):
         facts = machine_facts(runner, serial)
         if args.resume:
             validate_resume(report.machine_facts, facts)
+            report.machine_facts = {**facts, "encoder_backend": report.machine_facts["encoder_backend"]}
         else:
             report.machine_facts = facts
         requested = requested_checks(args.only, args.first or 1)
-        selected = selected_checks(args.only, args.first or 1, report.outcomes)
+        selected = selected_checks(args.only, args.first or 1, report.outcomes, report.machine_facts)
         if not selected:
             say("No pending checks selected.")
             return int(summarize(report, requested, say))

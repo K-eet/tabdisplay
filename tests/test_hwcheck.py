@@ -60,8 +60,8 @@ class CheckRegistryTest(unittest.TestCase):
         history = [hw.CheckOutcome(3, "codecs-dmabuf", "pass"),
                    hw.CheckOutcome(9, "adb-reverse-recovery", "skip"),
                    hw.CheckOutcome(17, "motion-benchmark", "fail")]
-        self.assertEqual([item.number for item in hw.selected_checks(args.only, args.first, history)], [9, 17])
-        self.assertEqual(hw.selected_checks({1}, 2, []), [])
+        self.assertEqual([item.number for item in hw.selected_checks(args.only, args.first, history, {"tablet": None})], [9, 17])
+        self.assertEqual(hw.selected_checks({1}, 2, [], {"tablet": None}), [])
         self.assertEqual(args.resume, Path("record.json"))
 
     def test_invalid_check_number(self):
@@ -232,6 +232,49 @@ class ReportTest(unittest.TestCase):
             screenshots = [f"{spec.number}/screenshots/{name}" for name in spec.screenshots]
             measurements, samples, backends = {}, [], list(spec.backends)
             bodies = {f"{spec.number}/{name}": b"saved check evidence\n" for name in spec.logs}
+            command = b"hwcheck: command exit 0\n"
+            keyframe = b"first frame is a keyframe: True\n" + command
+            stream = (STAT + "\n").encode()
+            usb_recovery = (b"tablet unplugged\nremoving the virtual monitor (tablet unplugged)\n"
+                            b"tablet is up: adb reverse armed\nhwcheck: first decoder ACK on connection 2\n")
+            launch = b"starting /repo/host/tdcap --node 24 --size 100x100 \n"
+            fixtures = {
+                1: {"daemon.log": b"tdcap exit after EOF: 0\n" * 4 + b"holding its body read\n" + stream,
+                    **dict.fromkeys(("idle-peer-1.log", "idle-peer-2.log", "recovery-peer.log"), keyframe)},
+                2: {"daemon.log": launch + b"tdcap exit after EOF: 0\n", "peer.log": keyframe,
+                    "tdcap-processes.log": b"hwcheck: command exit 1\n", "pipewire-nodes.log": command},
+                3: {**dict.fromkeys(("h264.log", "hevc.log"),
+                                    b"tdcap: format BGRx modifier 0x123\ntdcap: using VAAPI encoder\n"),
+                    **dict.fromkeys(("h264-peer.log", "hevc-peer.log"), keyframe)},
+                5: {"daemon.log": launch + b"tablet connected: 100x100\n" * 2
+                     + b"hwcheck: first decoder ACK on connection 1\n",
+                    "changed-size.log": b"removing the virtual monitor (tablet size changed)\n"
+                    b"starting /repo/host/tdcap --size 50x50 \n",
+                    "original-size-peer.log": keyframe, "changed-size-peer.log": keyframe, "tablet-recovery.log": stream},
+                6: {"stall.log": b"send failed: timed out\n", "stalled-write-recovery.log": keyframe},
+                7: {"daemon.log": b"remembered layout:\n",
+                    "saved-layout.json": b'{"eDP-1": {"pos": {"eDP-1": [0, 0], "virtual": [100, 0]}, "scale": 1.0}}'},
+                8: {"startup.log": b"touch and pen devices created\n",
+                    "late.log": b"virtual monitor did not appear in the layout\ntouch and pen devices created\n"},
+                9: {"daemon.log": usb_recovery, "reverse-list.log": f"UsbFfs {hw.ADB_PORT} {hw.ADB_PORT}\n".encode() + command},
+                11: {**dict.fromkeys(("host-build.log", "apk-build.log", "apk-install.log"), command), "daemon.log": stream},
+                12: {"daemon.log": b"rejected connection: client speaks v4, daemon v5\n", "v5-recovery.log": keyframe,
+                     "v4-rejection.log": b"host speaks v4\n" + command, "v5-android-recovery.log": stream,
+                     "version-sockets.log": b"hwcheck: v4 peer closed\nhwcheck: v4 host closed\n"},
+                15: {"decoder-limit-logcat.log": b"bad message length 8388609\n" + command,
+                     "decoder-sockets.log": b"hwcheck: source keyframe received\nhwcheck: near-limit ACK received\n"
+                     b"hwcheck: oversized peer closed\nhwcheck: recovery ACK received\n"},
+                16: {"daemon.log": stream + b"tablet disconnected\n", "android-api.log": b"34\n" + command,
+                     "charger-logcat.log": b"power disconnected; closing\n" + command},
+                17: dict.fromkeys(("vaapi-motion.log", "x264-motion.log"), b"hwcheck: workload 1.0 11.0\n" + command),
+                18: {"shm-x264.log": b"tdcap: format BGRx\ntdcap: captured 12 dropped 0\n" + stream},
+                20: {"hevc-socket.log": b"hwcheck: HEVC-only peer closed\n"},
+            }
+            for label, content in fixtures.get(spec.number, {}).items():
+                name = f"{spec.number}/{label}"
+                if name not in artifacts:
+                    artifacts.append(name)
+                bodies[name] = content
             for backend in spec.backends:
                 name = "h264.log" if spec.number == 3 else f"{backend}.log" if spec.benchmark else spec.logs[0]
                 bodies[f"{spec.number}/{name}"] += f"tdcap: using {'VAAPI' if backend == 'vaapi' else backend} encoder\n".encode()
@@ -246,6 +289,8 @@ class ReportTest(unittest.TestCase):
                     stream_evidence.append(dict(log=name, peer="1", start=start, end=len(host),
                                                 cutoff=100 + step, frames=1))
                 bodies[name] = host.encode()
+            if spec.number == 7:
+                bodies["7/daemon.log"] += usb_recovery + b"layout applied: [('eDP-1', 0, 0, 1.0), ('Meta-1', 100, 0, 1.0)]\n"
             if spec.id in {"tablet-decode-codecs", "hevc-refusal"}:
                 for codec, label in (("h264", "H.264"), ("hevc", "HEVC")) if spec.number == 14 else (("hevc-refusal", ""),):
                     name = f"{spec.number}/{codec}.log"
@@ -284,6 +329,8 @@ class ReportTest(unittest.TestCase):
                         "acks_per_second": 60.0,
                         "cpu_percent_of_one_core": {"tdcap": 20.0, "tabdisplayd": 10.0},
                     }
+                    for window in measurements[backend]["windows"]:
+                        bodies[path] += (f"\n{hw.MOTION_WINDOW}{json.dumps(window)}\n").encode()
             for item, body in bodies.items():
                 path = Path(root) / item
                 path.parent.mkdir(parents=True, exist_ok=True)
@@ -395,11 +442,13 @@ class ReportTest(unittest.TestCase):
             hw.RunReport(baseline, root).save(path)
             original = path.read_bytes()
             for key, changed in (("hostname", "other"), ("gpu", {"different": True}),
-                                 ("tablet", {"serial": "other"})):
+                                 ("tablet", {"serial": "other"}), ("os", "OtherOS"),
+                                 ("kernel", "other kernel"), ("cpu", "other CPU"),
+                                 ("gnome_shell", "GNOME Shell 999"), ("session_type", "other session")):
                 with self.subTest(key=key), patch.object(hw, "machine_facts", return_value={**baseline, key: changed}):
                     printed = []
                     self.assertEqual(hw.main(["--resume", str(path), "--only", "1"], runner, say=printed.append), 1)
-                    self.assertIn("different hardware", printed[-1])
+                    self.assertIn("does not match the saved report", printed[-1])
                     self.assertEqual(path.read_bytes(), original)
             self.assertNotIn(("systemctl", "--user", "is-active", "tabdisplay.service"), runner.commands)
 
@@ -421,6 +470,40 @@ class ReportTest(unittest.TestCase):
                     self.assertIn(error, printed[-1])
                     self.assertEqual(path.read_bytes(), original)
             spec.run.assert_called_once()
+
+    def test_resume_reruns_tablet_checks_after_device_facts_change_and_preserves_history(self):
+        api = ("adb", "-s", "tablet", "shell", "getprop", "ro.build.version.sdk")
+        model = ("adb", "-s", "tablet", "shell", "getprop", "ro.product.model")
+        for command, value, requested in ((api, b"35", 16), (model, b"new model", 18)):
+            with self.subTest(command=command), TemporaryDirectory() as root:
+                host, charger, shm = (hw.CHECKS[index] for index in (0, 15, 17))
+                host = replace(host, run=Mock())
+                shm = replace(shm, run=Mock(return_value=("skip", "Not tested")))
+                specs = (host, charger, shm)
+                registry = tuple({1: host, 11: replace(hw.CHECKS[10], id="unused-prerequisite"), 18: shm}.get(
+                    spec.number, spec) for spec in hw.CHECKS)
+                with patch.object(hw, "CHECKS", registry):
+                    report = self.sample_report(root, specs)
+                    original_attempt = report.outcomes[1 if requested == 16 else 2].attempts[0]
+                    output = Path(root) / "report.json"
+                    report.save(output)
+                    runner = FakeRunner({api: (0, b"34"), command: (0, value)})
+                    with patch.object(hw, "gpu_facts", return_value=report.machine_facts["gpu"]):
+                        printed = []
+                        self.assertEqual(hw.main(["--resume", str(output), "--only", f"1,{requested}"],
+                                                 runner, say=printed.append), 0)
+                    self.assertTrue(any("1 passed, 0 failed, 1 skipped" in line for line in printed))
+                    loaded = hw.RunReport.load(output)
+                    outcome = next(item for item in loaded.outcomes if item.number == requested)
+                    self.assertEqual([attempt["status"] for attempt in outcome.attempts], ["pass", "skip"])
+                    self.assertEqual(outcome.attempts[0], original_attempt)
+                    self.assertEqual(outcome.tablet, loaded.machine_facts["tablet"])
+                    host.run.assert_not_called()
+                    if requested == 16:
+                        self.assertIn("reports API 35", outcome.detail)
+                        self.assertEqual(runner.commands.count(api), 2)
+                    else:
+                        shm.run.assert_called_once()
 
     def test_resume_rejects_saved_dirty_build_regardless_of_current_dirty_state(self):
         git_status = ("git", "status", "--porcelain", "--untracked-files=no")
@@ -546,7 +629,8 @@ class ReportTest(unittest.TestCase):
             self.assertEqual(hw.RunReport.load(path), report)
             lines = []
             with patch.object(hw, "gpu_facts", return_value=report.machine_facts["gpu"]):
-                self.assertEqual(hw.main(["--resume", str(path)], FakeRunner(), say=lines.append), 0)
+                runner = FakeRunner({("adb", "-s", "tablet", "shell", "getprop", "ro.build.version.sdk"): (0, b"34")})
+                self.assertEqual(hw.main(["--resume", str(path)], runner, say=lines.append), 0)
             self.assertIn("20 passed", lines[-1])
             self.assertEqual(path.read_bytes(), original)
             baseline = json.loads(original)
@@ -656,6 +740,10 @@ class ReportTest(unittest.TestCase):
                         data["machine_facts"]["encoder_backend"] = []
                     else:
                         data["machine_facts"]["tablet"]["api"] = key.split()[-1]
+                        if key == "API 33":
+                            charger = data["outcomes"][15]
+                            charger["attempts"][-1]["tablet"] = charger["tablet"] = data["machine_facts"]["tablet"]
+                            reseal(charger)
                     path.write_text(json.dumps(data))
                     resume_rejects()
 
@@ -691,7 +779,7 @@ class ReportTest(unittest.TestCase):
             report.record(replace(outcome, status="fail", attempts=[], measurements={"vaapi": {"error": "failed"}}))
             report.save(path)
             self.assertEqual(hw.RunReport.load(path), report)
-            self.assertIn(17, [spec.number for spec in hw.selected_checks({17}, 1, report.outcomes)])
+            self.assertIn(17, [spec.number for spec in hw.selected_checks({17}, 1, report.outcomes, report.machine_facts)])
 
     def test_recording_a_pass_requires_preserving_the_live_evidence(self):
         with TemporaryDirectory() as root:
@@ -707,6 +795,70 @@ class ReportTest(unittest.TestCase):
             path = Path(root) / "report.json"
             report.save(path)
             self.assertEqual(hw.RunReport.load(path), report)
+
+    def test_recording_rechecks_machine_observations_on_the_sealed_snapshot(self):
+        mutations = {
+            1: ("daemon.log", b"holding its body read", b"no blocked write"),
+            2: ("tdcap-processes.log", b"command exit 1", b"command exit 0"),
+            3: ("hevc.log", b"modifier 0x123", b"no modifier"),
+            5: ("changed-size.log", b"tablet size changed", b"tablet unplugged"),
+            6: ("stall.log", b"timed out", b"connection reset"),
+            7: ("saved-layout.json", b"[100, 0]", b"[200, 0]"),
+            8: ("late.log", b"touch and pen devices created", b"no input"),
+            9: ("reverse-list.log", hw.ADB_PORT.encode(), b"tcp:1"),
+            11: ("apk-install.log", b"command exit 0", b"command exit 1"),
+            12: ("version-sockets.log", b"v4 host closed", b"v4 host still open"),
+            15: ("decoder-sockets.log", b"near-limit ACK received", b"no near-limit ACK"),
+            16: ("charger-logcat.log", b"power disconnected; closing", b"charger still connected"),
+            17: ("vaapi.log", hw.MOTION_WINDOW.encode(), b"not a motion window "),
+            18: ("shm-x264.log", b"captured 12 dropped", b"captured 0 dropped"),
+        }
+        for number, (name, before, after) in mutations.items():
+            with self.subTest(check=number), TemporaryDirectory() as root:
+                report = self.sample_report(root, (hw.CHECKS[number - 1],))
+                live_pass, = report.outcomes
+                self.assertEqual(live_pass.status, "pass", live_pass.detail)
+                artifact = Path(root) / str(number) / name
+                contents = artifact.read_bytes()
+                self.assertIn(before, contents)
+                if number == 18:
+                    # A truncated log can still contain a valid encoder marker, format and ACK stats.
+                    contents = b"\n".join(line for line in contents.splitlines() if before not in line)
+                else:
+                    contents = contents.replace(before, after.ljust(len(before)))
+                artifact.write_bytes(contents)
+                report.outcomes.clear()
+                report.record(replace(live_pass, attempts=[], evidence_sha256=None))
+                outcome, = report.outcomes
+                self.assertEqual(outcome.status, "fail")
+                self.assertIn("Could not preserve pass evidence", outcome.detail)
+                self.assertIsNone(outcome.evidence_sha256)
+
+    def test_recording_requires_log_prefixes_seen_by_the_live_runner(self):
+        def exercise(ctx):
+            path = ctx.directory / "test.log"
+            path.write_text("original stream\nstream verified\n")
+            ctx.wait(path, "stream verified")
+            return "passed"
+
+        spec = hw.CheckSpec(1, "probe", "test", "probe", exercise, logs=("test.log",))
+        with TemporaryDirectory() as root, patch.object(hw, "CHECKS", (spec,)):
+            directory = Path(root) / "attempt"
+            directory.mkdir()
+            facts = hw.machine_facts(FakeRunner(), None)
+            report = hw.RunReport(facts, root)
+            ctx = hw.CheckSession(spec, directory, None, FakeRunner(), None, None, facts)
+            outcome = hw.run_check(ctx)
+            artifact = directory / "test.log"
+            with artifact.open("a") as stream:
+                stream.write("normal daemon shutdown\n")
+            report.record(outcome)
+            self.assertEqual(outcome.status, "pass")
+            artifact.write_text(artifact.read_text().replace("original stream", "changed stream!"))
+            changed = replace(outcome, attempts=[], evidence_sha256=None)
+            report.record(changed)
+            self.assertEqual(changed.status, "fail")
+            self.assertIn("Observed evidence changed", changed.detail)
 
     def test_host_only_warns_before_stopping_user_service(self):
         service = ("systemctl", "--user")

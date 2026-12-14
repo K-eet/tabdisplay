@@ -143,10 +143,13 @@ untracked reports and artifacts do not prevent resuming. A failed requested
 check exits with status 1.
 Resume checks that saved passes and their evidence files are intact and match
 the recorded run, guarding against stale, partial, corrupted, or mismatched
-reports. It does not authenticate a deliberately forged report.
+reports. It does not authenticate a deliberately forged report. If the same
+tablet's model or Android version changes, tablet checks must pass again;
+their earlier attempts remain in the report.
 
 The motion check measures VAAPI and x264 separately: FPS, ACKs per second,
-CPU use for `tdcap` and `tabdisplayd` (100% = one CPU core), and
+CPU use for `tdcap` and `tabdisplayd` (100% = one CPU core; validation checks
+for finite, non-negative values, not a host-capacity ceiling), and
 `dequeue_to_decoder_release_ack_ms`, from the helper's frame timestamp
 (dequeue or replay) to the host receiving the decoder-release ACK. This is
 not producer capture or panel scan-out latency. The summary takes the highest
