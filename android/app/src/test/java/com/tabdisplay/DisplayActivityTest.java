@@ -9,6 +9,7 @@ import android.os.Looper;
 import android.view.InputDevice;
 import android.view.MotionEvent;
 import android.view.SurfaceView;
+import android.view.View.MeasureSpec;
 import android.view.ViewGroup;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
@@ -105,13 +106,24 @@ public class DisplayActivityTest {
     public void surfaceCallbackSetsVideoLayoutToTheAspectFitViewport() {
         root.layout(0, 0, 1001, 801);
         activity.resizeVideoSurface(800, 400);
-        video.getLayoutParams().width = ViewGroup.LayoutParams.MATCH_PARENT;
-        video.getLayoutParams().height = ViewGroup.LayoutParams.MATCH_PARENT;
+        var params = video.getLayoutParams();
+        params.width = ViewGroup.LayoutParams.MATCH_PARENT;
+        params.height = ViewGroup.LayoutParams.MATCH_PARENT;
+        video.setLayoutParams(params);
+        int widthSpec = MeasureSpec.makeMeasureSpec(1001, MeasureSpec.EXACTLY);
+        int heightSpec = MeasureSpec.makeMeasureSpec(801, MeasureSpec.EXACTLY);
+        shadowOf(Looper.getMainLooper()).idle();
+        root.measure(widthSpec, heightSpec);
+        root.layout(0, 0, 1001, 801);
+        assertEquals(801, video.getHeight());
 
         activity.surfaceChanged(video.getHolder(), 0, 800, 400);
+        shadowOf(Looper.getMainLooper()).idle();
+        root.measure(widthSpec, heightSpec);
+        root.layout(0, 0, 1001, 801);
 
-        assertEquals(1001, video.getLayoutParams().width);
-        assertEquals(501, video.getLayoutParams().height);
+        assertEquals(1001, video.getWidth());
+        assertEquals(501, video.getHeight());
     }
 
     private LinkedBlockingQueue<byte[]> captureInput() {
