@@ -102,6 +102,7 @@ static int want_idr = 1, want_refine, quitting;
 static uint64_t n_captured, n_dropped;
 
 static pthread_mutex_t out_lock = PTHREAD_MUTEX_INITIALIZER;
+static int output_stopped;
 
 static void die(const char *fmt, ...)
 {
@@ -141,7 +142,7 @@ static void emit(char type, const void *head, size_t head_len,
     };
     pthread_mutex_lock(&out_lock);
     int idx = 0;
-    while (idx < 3) {
+    while (!output_stopped && idx < 3) {
         if (iov[idx].iov_len == 0) { idx++; continue; }
         ssize_t n = writev(STDOUT_FILENO, iov + idx, 3 - idx);
         if (n < 0) {
@@ -153,7 +154,7 @@ static void emit(char type, const void *head, size_t head_len,
                 };
                 if (poll(fds, 2, -1) < 0 && errno != EINTR)
                     die("poll stdout: %m");
-                if (fds[1].revents) break;
+                if (fds[1].revents) output_stopped = 1;
                 continue;
             }
             _exit(0);               /* reader went away: normal shutdown */

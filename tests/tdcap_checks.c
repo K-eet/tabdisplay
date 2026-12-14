@@ -3,10 +3,15 @@
 #undef main
 #include <assert.h>
 
+struct record_body {
+    uint8_t *data;
+    size_t len;
+};
+
 static void *write_record(void *data)
 {
-    (void)data;
-    emit('T', NULL, 0, NULL, 0);
+    const struct record_body *body = data;
+    emit('S', NULL, 0, body->data, body->len);
     return NULL;
 }
 
@@ -57,13 +62,23 @@ int main(void)
     video.n_datas = 1;
     assert(has_video(&video));
 
-    while (write(STDOUT_FILENO, record, 1) == 1) {}
-    assert(errno == EAGAIN);
+    int capacity = fcntl(STDOUT_FILENO, F_GETPIPE_SZ);
+    assert(capacity > 0);
+    struct record_body large = { .len = (size_t)capacity + 8 };
+    large.data = calloc(1, large.len);
+    assert(large.data);
     stop_fd = eventfd(0, 0);
     assert(stop_fd >= 0);
     pthread_t writer;
-    assert(pthread_create(&writer, NULL, write_record, NULL) == 0);
+    assert(pthread_create(&writer, NULL, write_record, &large) == 0);
+    struct pollfd readable = { .fd = output[0], .events = POLLIN };
+    assert(poll(&readable, 1, 1000) == 1);
     assert(eventfd_write(stop_fd, 1) == 0);
     assert(pthread_join(writer, NULL) == 0);
+    assert(read(output[0], large.data, large.len) == capacity);
+    assert(large.data[0] == 'S');
+    emit('P', record, 9, NULL, 0);
+    assert(read(output[0], record, sizeof record) < 0 && errno == EAGAIN);
+    free(large.data);
     return 0;
 }
