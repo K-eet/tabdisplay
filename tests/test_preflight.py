@@ -235,7 +235,7 @@ class PreflightTests(unittest.TestCase):
         self.assert_status(pf.check_adb, pf.Status.FAIL, "not found")
         self.probe.tools.add("adb")
         self.assert_status(pf.check_adb, pf.Status.WARN, "adb devices failed")
-        cmd = ("adb", "devices")
+        cmd = ("adb", "devices", "-l")
         header = "List of devices attached\n"
         self.probe.commands[cmd] = (0, header + "\n")
         self.assert_status(pf.check_adb, pf.Status.WARN, "no authorized device")
@@ -243,14 +243,14 @@ class PreflightTests(unittest.TestCase):
         self.assert_status(pf.check_adb, pf.Status.WARN, "no authorized device")
         self.probe.commands[cmd] = (0, header + "serial1\tunauthorized\n")
         self.assert_status(pf.check_adb, pf.Status.WARN, "unauthorized")
-        self.probe.commands[cmd] = (0, header + "serial2\tdevice\n")
+        self.probe.commands[cmd] = (0, header + "serial2    device usb:1-4 transport_id:2\n")
         result = self.assert_status(pf.check_adb, pf.Status.PASS, "connected")
         self.assertNotIn("serial2", result.detail)
 
     def test_adb_requires_a_unique_device_or_authorized_serial_override(self):
         self.probe.tools.add("adb")
-        command = ("adb", "devices")
-        self.probe.commands[command] = (0, "List of devices attached\nfirst\tdevice\nsecond\tdevice\n")
+        command = ("adb", "devices", "-l")
+        self.probe.commands[command] = (0, "List of devices attached\nfirst    device usb:1-4\nsecond    device usb:1-5\n")
         result = self.assert_status(pf.check_adb, pf.Status.WARN, "multiple devices")
         self.assertIn("ADB_SERIAL", result.hint)
         self.probe.environment["ADB_SERIAL"] = "missing"
@@ -261,6 +261,21 @@ class PreflightTests(unittest.TestCase):
         self.assert_status(pf.check_adb, pf.Status.WARN, "does not select an authorized device")
         del self.probe.environment["ADB_SERIAL"]
         self.assert_status(pf.check_adb, pf.Status.WARN, "multiple devices")
+
+    def test_adb_authorized_network_transport_does_not_pass_as_usb(self):
+        self.probe.tools.add("adb")
+        for serial in ("192.168.1.50:5555", "adb-example._adb-tls-connect._tcp", "emulator-5554"):
+            self.probe.commands["adb", "devices", "-l"] = (
+                0, f"List of devices attached\n{serial}    device product:tablet transport_id:2\n",
+            )
+            for override in (None, serial):
+                with self.subTest(serial=serial, override=override):
+                    if override:
+                        self.probe.environment["ADB_SERIAL"] = override
+                    else:
+                        self.probe.environment.pop("ADB_SERIAL", None)
+                    result = self.assert_status(pf.check_adb, pf.Status.WARN, "no USB transport")
+                    self.assertIn("USB serial", result.hint)
 
     def test_build_tools_list_missing_commands(self):
         self.probe.tools.add("gcc")
@@ -356,7 +371,7 @@ class PreflightTests(unittest.TestCase):
         self.probe.commands["vainfo", "--display", "drm", "--device", node] = (
             0, " VAProfileH264Main : VAEntrypointEncSlice\n",
         )
-        self.probe.commands["adb", "devices"] = (0, "List of devices attached\n\n")
+        self.probe.commands["adb", "devices", "-l"] = (0, "List of devices attached\n\n")
         for lib in pf.BUILD_LIBRARIES:
             self.probe.commands["pkg-config", "--exists", lib] = (0, "")
         self.probe.libraries.update(pf.X11_LIBRARIES)
@@ -366,7 +381,7 @@ class PreflightTests(unittest.TestCase):
         self.populate_required_host()
         self.probe.environment.update(DISPLAY=":0", ANDROID_HOME="/opt/sdk")
         self.probe.displays[":0"] = pf.XDisplay.READY
-        self.probe.commands["adb", "devices"] = (0, "List of devices attached\nserial\tdevice\n")
+        self.probe.commands["adb", "devices", "-l"] = (0, "List of devices attached\nserial    device usb:1-4\n")
         self.probe.modules["gi.repository.Gtk"] = Mock()
         self.probe.paths.update(("/dev/uinput", "/opt/sdk/platforms/android-34/android.jar",
                                  "/opt/sdk/build-tools/34.0.0/aapt2"))

@@ -3,6 +3,7 @@
 import argparse
 import ast
 import fcntl
+import itertools
 import json
 import os
 import platform
@@ -32,6 +33,9 @@ ACTIVITY = APP + "/.DisplayActivity"
 RECORD_HEADER = struct.Struct("<cI")
 ACK_LATENCY = "capture_to_decoder_release_ack_ms"
 MOTION_WINDOW = "hwcheck: motion window "
+CONNECTION = "hwcheck: accepted connection "
+DECODER_ACK = "hwcheck: first decoder ACK on connection "
+ENCODER_LOG = re.compile(r"tdcap: using (VAAPI|x264) encoder")
 MOTION_DURATION_S = 20
 MIN_MOTION_WINDOWS = 2
 VAAPI_BASELINE_FPS = 60.0
@@ -58,6 +62,8 @@ class StatsSample:
     link_rtt_ms: float
     source: str = "daemon"
     peer_type: str = "tablet"
+    log_path: str | None = None
+    backend: str = "unknown"
 
     @property
     def ack_latency(self):
@@ -156,8 +162,19 @@ class CheckSpec:
     run: Callable
 
 
-def parse_stats(text: str, peer_type="tablet") -> list[StatsSample]:
-    return [StatsSample(*map(float, match.groups()), peer_type=peer_type) for match in STATS.finditer(text)]
+def parse_stats(text: str, peer_type="tablet", *, log_path=None, backend="unknown") -> list[StatsSample]:
+    return [StatsSample(*map(float, match.groups()), peer_type=peer_type, log_path=log_path, backend=backend)
+            for match in STATS.finditer(text)]
+
+
+def parse_daemon_stats(log, peer_type, log_path):
+    backend, backends, samples = "unknown", set(), []
+    for line in log.splitlines():
+        if match := ENCODER_LOG.search(line):
+            backend = match[1].lower()
+            backends.add(backend)
+        samples.extend(parse_stats(line, peer_type, log_path=log_path, backend=backend))
+    return samples, backends
 
 
 def benchmark_measurements(samples: list[StatsSample]) -> dict:
@@ -546,6 +563,34 @@ def trace_refinement(td):
     td.Capture = RefinementCapture
 
 
+def trace_connections(td):
+    read_message = td.read_msg
+    peers = itertools.count(1)
+    active = threading.local()
+
+    class ConnectionTraceDaemon(td.Daemon):
+        def handle_client(self, conn):
+            active.daemon, active.id = self, next(peers)
+            active.accepted = active.acknowledged = False
+            super().handle_client(conn)
+
+    def read_with_trace(conn):
+        if not active.accepted:
+            with active.daemon.ack_cond:
+                if active.daemon.client is conn:
+                    active.accepted = True
+                    td.log.info("%s%d", CONNECTION, active.id)
+        kind, payload = read_message(conn)
+        if active.accepted and not active.acknowledged and kind == "A" and len(payload) >= 12:
+            with active.daemon.ack_cond:
+                if active.daemon.client is conn:
+                    active.acknowledged = True
+                    td.log.info("%s%d", DECODER_ACK, active.id)
+        return kind, payload
+
+    td.Daemon, td.read_msg = ConnectionTraceDaemon, read_with_trace
+
+
 class SmallSendBuffer:
     def __init__(self, conn):
         self.conn = conn
@@ -610,6 +655,8 @@ def trace_daemon(mode, directory):
         trace_late_layout(td)
     elif mode == "stalled-write":
         trace_stalled_write(td)
+    if mode in {"cursor", "reconnect"}:
+        trace_connections(td)
     del sys.argv[1:4]
     return td.main()
 
@@ -618,9 +665,28 @@ def wait_stream(ctx, log, offset=0):
     return ctx.wait(log, r"capture->on-screen ms: p50 (?!0\.0 )\d+\.\d", offset, timeout=25)
 
 
+def wait_connected_stream(ctx, log, offset=0, previous=None):
+    different = rf"(?!{previous}\b)" if previous is not None else ""
+    connection = ctx.wait(log, rf"{CONNECTION}{different}(\d+)\b", offset, timeout=25)
+    peer = connection[1]
+    ctx.wait(log, rf"{DECODER_ACK}{peer}\b", offset + connection.end(), timeout=25)
+    return peer
+
+
+def stop_app(ctx, label):
+    success(ctx.adb(label, "shell", "am", "force-stop", APP), "Could not stop the app")
+
+
 def restart_app(ctx, label):
-    success(ctx.adb(label + "-stop", "shell", "am", "force-stop", APP), "Could not stop the app")
+    stop_app(ctx, label + "-stop")
     launch_app(ctx, label + "-start")
+
+
+def restart_stream(ctx, log, label, previous):
+    stop_app(ctx, label + "-stop")
+    offset = len(read_log(log))
+    launch_app(ctx, label + "-start")
+    return wait_connected_stream(ctx, log, offset, previous)
 
 
 def launch_app(ctx, label):
@@ -815,24 +881,21 @@ def check_cursor(ctx):
 
 def check_cursor_mode(ctx, mode):
     with ctx.daemon(mode, "--cursor", mode, trace="cursor") as log:
-        wait_stream(ctx, log)
+        peer = wait_connected_stream(ctx, log)
         ctx.ready(f"{mode}: Move the cursor over light and dark content. Inspect transparent edges and click alignment.")
         ctx.ready("Move the cursor off the tablet so it is hidden. Leave the mouse still.")
-        offset = len(read_log(log))
-        restart_app(ctx, f"{mode}-hidden-reconnect")
-        wait_stream(ctx, log, offset)
+        restart_stream(ctx, log, f"{mode}-hidden-reconnect", peer)
         ctx.ready("Check the cursor is still hidden after reconnect. Move it back in and out to verify show/hide.")
         return ctx.judge(f"{mode}: Were alpha, hotspot, visibility, and the hidden reconnect correct?")
 
 
 def check_reconnect(ctx):
-    with ctx.daemon() as log:
-        wait_stream(ctx, log)
+    with ctx.daemon(trace="reconnect") as log:
+        peer = wait_connected_stream(ctx, log)
         first = ctx.wait(log, r"tablet connected: (\d+)x(\d+)")
         same_offset = len(read_log(log))
-        restart_app(ctx, "same-size")
+        restart_stream(ctx, log, "same-size", peer)
         ctx.wait(log, f"tablet connected: {first[1]}x{first[2]}", same_offset)
-        wait_stream(ctx, log, same_offset)
         require("starting " not in read_log(log)[same_offset:], "Same-size reconnect restarted capture")
     # Android advertises its physical panel size, even after adb wm size.
     with ctx.daemon("changed-size", local=True) as log:
@@ -875,20 +938,20 @@ def layout_matches(saved, applied):
 
 def check_hotplug(ctx):
     path = ctx.directory / "layout-hotplug.json"
-    with ctx.daemon(layout_name=path.name) as log:
-        wait_stream(ctx, log)
+    with ctx.daemon(layout_name=path.name, trace="reconnect") as log:
+        peer = wait_connected_stream(ctx, log)
         offset = len(read_log(log))
         ctx.ready("In Settings → Displays, move the virtual monitor to a different position and apply.")
         ctx.wait(log, "remembered layout:", offset)
         saved = json.loads(path.read_text())
         (ctx.directory / "saved-layout.json").write_text(json.dumps(saved, indent=2) + "\n")
-        offset = tablet_hotplug(ctx, log)
+        offset = tablet_hotplug(ctx, log, peer)
         applied = ctx.wait(log, r"layout applied: (\[.*\])", offset)
         require(layout_matches(saved, ast.literal_eval(applied[1])), f"Restored layout differs from {path.name}")
     return "Unplug removed the monitor; reconnect restored the saved position and scale."
 
 
-def tablet_hotplug(ctx, log):
+def tablet_hotplug(ctx, log, peer):
     offset = len(read_log(log))
     ctx.ready("Unplug the USB data cable from the tablet.")
     ctx.wait(log, "tablet unplugged", offset)
@@ -896,8 +959,7 @@ def tablet_hotplug(ctx, log):
     offset = len(read_log(log))
     ctx.ready("Plug the USB data cable back in.")
     ctx.wait(log, "tablet is up: adb reverse armed", offset)
-    ctx.wait(log, "tablet connected:", offset)
-    wait_stream(ctx, log, offset)
+    wait_connected_stream(ctx, log, offset, peer)
     return offset
 
 
@@ -916,9 +978,9 @@ def check_input(ctx):
 
 
 def check_reverse(ctx):
-    with ctx.daemon() as log:
-        wait_stream(ctx, log)
-        tablet_hotplug(ctx, log)
+    with ctx.daemon(trace="reconnect") as log:
+        peer = wait_connected_stream(ctx, log)
+        tablet_hotplug(ctx, log, peer)
         rules = success(ctx.adb("reverse-list", "reverse", "--list"), "Could not list reverse rules")
         require(any(line.split()[-2:] == [ADB_PORT, ADB_PORT] for line in rules.splitlines()),
                 f"adb reverse did not restore {ADB_PORT}")
@@ -991,8 +1053,8 @@ def resize_tablet(ctx):
 
 
 def check_pointer(ctx):
-    with ctx.daemon() as log:
-        wait_stream(ctx, log)
+    with ctx.daemon(trace="reconnect") as log:
+        peer = wait_connected_stream(ctx, log)
         ctx.ready("Park the cursor on a distinct feature on the tablet. Leave it stationary for all three screenshots.")
         with resize_tablet(ctx):
             ctx.ready("Inspect the stationary pointer after the resize.")
@@ -1000,13 +1062,12 @@ def check_pointer(ctx):
             offset = len(read_log(log))
             success(ctx.adb("surface-home", "shell", "input", "keyevent", "KEYCODE_HOME"), "Could not leave the app")
             ctx.wait(log, "tablet disconnected", offset)
+            offset = len(read_log(log))
             launch_app(ctx, "surface-return")
-            wait_stream(ctx, log, offset)
+            peer = wait_connected_stream(ctx, log, offset, peer)
             ctx.ready("Inspect the pointer after leaving and returning to the video surface.")
             ctx.screenshot("surface-recreation")
-            offset = len(read_log(log))
-            restart_app(ctx, "pointer-reconnect")
-            wait_stream(ctx, log, offset)
+            restart_stream(ctx, log, "pointer-reconnect", peer)
             ctx.ready("Inspect the pointer after restarting the app and reconnecting.")
             ctx.screenshot("reconnect")
     return ctx.judge("Did the pointer stay on the same feature after all three events?")
@@ -1136,6 +1197,10 @@ def motion_trial(ctx, backend):
         ctx.wait(log, f"tdcap: using {expected} encoder")
         start, end = motion(ctx, f"{backend}-motion", MOTION_DURATION_S)
         windows = motion_samples(read_log(log), start, end)
+    for window in windows:
+        if window["stats"]:
+            window["stats"] = {**window["stats"], "backend": backend,
+                               "log_path": str(log.relative_to(log.parent.parent))}
     samples = [StatsSample.from_dict(window["stats"]) for window in windows if window["stats"]]
     measurement = ctx.measurements[backend]
     measurement.update(benchmark_measurements(samples))
@@ -1250,9 +1315,9 @@ def run_check(ctx):
     backends = set()
     for path, peer_type in ctx.daemon_logs.items():
         if path.is_file():
-            log = read_log(path)
-            samples[peer_type].extend(parse_stats(log, peer_type))
-            backends.update(backend.lower() for backend in re.findall(r"tdcap: using (VAAPI|x264) encoder", log))
+            observed, used = parse_daemon_stats(read_log(path), peer_type, str(path.relative_to(ctx.directory.parent)))
+            samples[peer_type].extend(observed)
+            backends.update(used)
     facts = ctx.facts or {"hostname": None, "gpu": None, "tablet": None, "git_commit": None}
     identity = {**hardware_identity(facts), "commit": facts["git_commit"], "backend": sorted(backends)}
     return CheckOutcome(

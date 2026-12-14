@@ -1,4 +1,5 @@
 import json
+import re
 import struct
 import subprocess
 import unittest
@@ -6,6 +7,7 @@ from contextlib import nullcontext
 from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Condition
 from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
 
@@ -133,6 +135,8 @@ class StatsTest(unittest.TestCase):
                     self.assertIn("60.0 fps", ctx.say.call_args.args[0])
                     self.assertIn(hw.ACK_LATENCY, ctx.say.call_args.args[0])
                     self.assertEqual(ctx.measurements["x264"]["acks_per_second"], 60)
+                    raw = ctx.measurements["x264"]["windows"][0]["stats"]
+                    self.assertEqual((raw["backend"], raw["log_path"]), ("x264", "daemon.log"))
                     self.assertEqual(ctx.measurements["vaapi"]["cpu_percent_of_one_core"],
                                      {"tdcap": 150, "tabdisplayd": 20})
                 self.assertEqual(motion.call_args_list, [call(ctx, "vaapi-motion", 20), call(ctx, "x264-motion", 20)])
@@ -161,6 +165,17 @@ class StatsTest(unittest.TestCase):
                 hw.motion_trial(ctx, "x264")
             with self.assertRaisesRegex(OSError, "ACK/s in every window"):
                 hw.motion_trial(ctx, "vaapi")
+
+    def test_motion_refuses_to_measure_without_selected_backend_evidence(self):
+        for backend, marker in (("vaapi", "VAAPI"), ("x264", "x264")):
+            with self.subTest(backend=backend):
+                ctx = Mock(spec=hw.CheckSession)
+                ctx.daemon.return_value = nullcontext(Path("daemon.log"))
+                ctx.wait.side_effect = [None, OSError(f"Missing {marker} encoder log")]
+                with patch.object(hw, "motion", side_effect=AssertionError("Motion started without proof")):
+                    with self.assertRaisesRegex(OSError, f"Missing {marker} encoder log"):
+                        hw.motion_trial(ctx, backend)
+                self.assertEqual(ctx.wait.call_args.args, (Path("daemon.log"), f"tdcap: using {marker} encoder"))
 
     def test_motion_trace_uses_daemon_ack_counters_even_when_no_stats_line_is_emitted(self):
         daemon = hw.daemon_module()
@@ -211,7 +226,7 @@ class ReportTest(unittest.TestCase):
     def test_cli_saves_a_check_before_quit_and_resumes_in_same_report(self):
         def first(ctx):
             path = ctx.directory / "daemon.log"
-            path.write_text(STAT)
+            path.write_text("tdcap: using x264 encoder\n" + STAT)
             ctx.daemon_logs[path] = "tablet"
             return "first passed"
 
@@ -233,7 +248,9 @@ class ReportTest(unittest.TestCase):
             self.assertEqual(status, 0)
             saved = hw.RunReport.load(output)
             self.assertEqual([item.id for item in saved.outcomes], ["first", "second"])
-            self.assertEqual(saved.outcomes[0].tablet_stats, hw.parse_stats(STAT))
+            attempt_dir = Path(saved.outcomes[0].artifacts[0]).parent
+            self.assertEqual(saved.outcomes[0].tablet_stats,
+                             hw.parse_stats(STAT, log_path=str(attempt_dir / "daemon.log"), backend="x264"))
             self.assertEqual(saved.outcomes[1].note, "looks good")
             self.assertIn("Results:", printed[-1])
 
@@ -353,13 +370,16 @@ class ReportTest(unittest.TestCase):
             runner = Mock()
 
             def daemon_process(_args, path):
-                path.write_text("tdcap: using x264 encoder (H.264)\n" + STAT)
+                backend = "VAAPI" if path.stem == "vaapi" else "x264"
+                path.write_text(f"tdcap: using {backend} encoder\n" + STAT)
                 return nullcontext(Mock(returncode=0))
 
             runner.process.side_effect = daemon_process
 
             def exercise(ctx):
-                with ctx.daemon("tablet"):
+                with ctx.daemon("vaapi"):
+                    pass
+                with ctx.daemon("x264"):
                     pass
                 with ctx.daemon("fake", local=True):
                     pass
@@ -367,20 +387,25 @@ class ReportTest(unittest.TestCase):
                 return "yes"
 
             spec = hw.CheckSpec(1, "probe", "test", "probe", exercise)
-            ctx = hw.CheckSession(spec, Path(root), "tablet", runner, None, None)
+            directory = Path(root) / "check"
+            directory.mkdir()
+            ctx = hw.CheckSession(spec, directory, "tablet", runner, None, None)
             with patch.object(ctx, "wait"):
                 outcome = hw.run_check(ctx)
             command_ports = [args[args.index("--port") + 1] for args, _ in
                              (item.args for item in runner.process.call_args_list)]
-            self.assertEqual(command_ports, [str(hw.PORT), str(hw.SYNTHETIC_PORT)])
+            self.assertEqual(command_ports, [str(hw.PORT), str(hw.PORT), str(hw.SYNTHETIC_PORT)])
             self.assertNotEqual(hw.PORT, hw.SYNTHETIC_PORT)
             self.assertEqual(hw.fakeclient_command("5", "1280x720")[-1], str(hw.SYNTHETIC_PORT))
-            self.assertEqual(outcome.tablet_stats, hw.parse_stats(STAT))
-            self.assertEqual(outcome.synthetic_stats, hw.parse_stats(STAT, "fakeclient"))
+            self.assertEqual(outcome.tablet_stats,
+                             [*hw.parse_stats(STAT, log_path="check/vaapi.log", backend="vaapi"),
+                              *hw.parse_stats(STAT, log_path="check/x264.log", backend="x264")])
+            self.assertEqual(outcome.synthetic_stats,
+                             hw.parse_stats(STAT, "fakeclient", log_path="check/fake.log", backend="x264"))
             self.assertIn(hw.ACK_LATENCY, outcome.to_dict()["tablet_stats"][0])
             self.assertNotIn(hw.ACK_LATENCY, outcome.to_dict()["synthetic_stats"][0])
             self.assertEqual(outcome.synthetic_stats[0].source, "daemon")
-            self.assertEqual(outcome.identity["backend"], ["x264"])
+            self.assertEqual(outcome.identity["backend"], ["vaapi", "x264"])
 
     def test_quit_prints_resume_command_with_original_selection_and_serial(self):
         printed = []
@@ -420,12 +445,16 @@ class HardwareHelpersTest(unittest.TestCase):
         ctx = Mock(spec=hw.CheckSession)
         ctx.daemon.side_effect = [nullcontext(Path(mode + ".log")) for mode in ("overlay", "embedded")]
         ctx.judge.side_effect = [("pass", ""), ("fail", "stayed visible")]
-        with patch.object(hw, "read_log", return_value=""), patch.object(hw, "restart_app") as restart:
+        with patch.object(hw, "wait_connected_stream", side_effect=["1", "2"]) as connected, \
+                patch.object(hw, "restart_stream") as restart:
             status, note = hw.check_cursor(ctx)
         self.assertEqual(ctx.daemon.call_args_list, [call("overlay", "--cursor", "overlay", trace="cursor"),
                                                     call("embedded", "--cursor", "embedded", trace="cursor")])
-        self.assertEqual(restart.call_args_list, [call(ctx, "overlay-hidden-reconnect"),
-                                                 call(ctx, "embedded-hidden-reconnect")])
+        self.assertEqual(connected.call_args_list, [call(ctx, Path("overlay.log")), call(ctx, Path("embedded.log"))])
+        self.assertEqual(restart.call_args_list, [
+            call(ctx, Path("overlay.log"), "overlay-hidden-reconnect", "1"),
+            call(ctx, Path("embedded.log"), "embedded-hidden-reconnect", "2"),
+        ])
         self.assertEqual(status, "fail")
         self.assertIn("embedded: fail (stayed visible)", note)
 
@@ -435,12 +464,81 @@ class HardwareHelpersTest(unittest.TestCase):
                                   Mock(side_effect=["", "", "", "f overlay stayed visible", "s"]), None)
             with patch.object(ctx, "daemon", side_effect=[
                 nullcontext(Path(mode + ".log")) for mode in ("overlay", "embedded")
-            ]), patch.object(hw, "wait_stream"), patch.object(hw, "read_log", return_value=""), \
-                    patch.object(hw, "restart_app"):
+            ]), patch.object(hw, "wait_connected_stream"), patch.object(hw, "restart_stream"):
                 outcome = hw.run_check(ctx)
             self.assertEqual(outcome.status, "fail")
             self.assertIn("overlay: fail (overlay stayed visible)", outcome.note)
             self.assertIn("embedded: skip", outcome.note)
+
+    def test_reconnect_rejects_delayed_stats_and_acks_from_the_previous_connection(self):
+        log = Path("daemon.log")
+        old = f"{hw.CONNECTION}1\n{hw.DECODER_ACK}1\n"
+        valid = f"{hw.CONNECTION}2\n{hw.DECODER_ACK}2\n"
+        for suffix, expected in (
+            (STAT + "\n" + old, "accepted connection"),
+            (STAT + f"\n{hw.CONNECTION}2\n{hw.DECODER_ACK}1\n", "first decoder ACK"),
+            (valid, None),
+        ):
+            with self.subTest(suffix=suffix):
+                ctx = Mock(spec=hw.CheckSession)
+
+                def wait(_log, pattern, offset=0, **_kwargs):
+                    if match := re.search(pattern, (old + suffix)[offset:]):
+                        return match
+                    raise OSError(pattern)
+
+                ctx.wait.side_effect = wait
+                with patch.object(hw, "read_log", return_value=old), patch.object(hw, "stop_app"), \
+                        patch.object(hw, "launch_app"):
+                    if expected:
+                        with self.assertRaisesRegex(OSError, expected):
+                            hw.restart_stream(ctx, log, "reconnect", "1")
+                    else:
+                        self.assertEqual(hw.restart_stream(ctx, log, "reconnect", "1"), "2")
+
+    def test_connection_trace_ignores_ack_from_a_replaced_socket(self):
+        class Daemon:
+            ack_cond = Condition()
+            client = None
+
+            def handle_client(self, conn):
+                td.read_msg(conn)
+                self.client = conn
+                td.read_msg(conn)
+                td.read_msg(conn)
+
+        def read(conn):
+            kind, payload, replace_peer = next(conn)
+            if replace_peer:
+                daemon.client = object()
+            return kind, payload
+
+        td = SimpleNamespace(Daemon=Daemon, read_msg=read, log=Mock())
+        hw.trace_connections(td)
+        daemon = td.Daemon()
+        hello, ack = ("H", b"", False), ("A", bytes(12), False)
+        daemon.handle_client(iter([hello, ("A", bytes(12), True), ack]))
+        daemon.handle_client(iter([hello, ack, ack]))
+        self.assertEqual(td.log.info.call_args_list, [
+            call("%s%d", hw.CONNECTION, 1),
+            call("%s%d", hw.CONNECTION, 2),
+            call("%s%d", hw.DECODER_ACK, 2),
+        ])
+
+    def test_forced_x264_requires_backend_then_decoder_ack_before_owner_verdict(self):
+        for error in ("backend missing", "decoder ACK missing"):
+            with self.subTest(error=error):
+                ctx = Mock(spec=hw.CheckSession)
+                log = Path("forced-x264.log")
+                ctx.daemon.return_value = nullcontext(log)
+                ctx.wait.side_effect = ([OSError(error)] if error == "backend missing"
+                                        else [None, OSError(error)])
+                with self.assertRaisesRegex(OSError, error):
+                    hw.check_forced_x264(ctx)
+                self.assertEqual(ctx.wait.call_args_list[0], call(log, "tdcap: using x264 encoder"))
+                if error == "decoder ACK missing":
+                    self.assertIn("capture->on-screen", ctx.wait.call_args.args[1])
+                ctx.judge.assert_not_called()
 
     def test_x264_checks_require_backend_capture_and_decoder_evidence(self):
         ctx = Mock(spec=hw.CheckSession)

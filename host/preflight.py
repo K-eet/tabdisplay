@@ -230,26 +230,30 @@ def check_adb(probe: SystemProbe) -> CheckResult:
     name = "ADB / tablet"
     if not probe.which("adb"):
         return CheckResult(name, Status.FAIL, "adb not found in PATH.", "sudo apt-get install -y adb")
-    devices = probe.run_cmd("adb", "devices")
+    devices = probe.run_cmd("adb", "devices", "-l")
     if devices.returncode != 0:
         return CheckResult(name, Status.WARN, "adb installed, but adb devices failed.",
-                           "Run adb devices to diagnose the connection. " + USB_DEBUGGING)
-    rows = {fields[0]: fields[1] for line in devices.stdout.splitlines()
-            if "\t" in line and len(fields := line.split()) >= 2}
+                           "Run adb devices -l to diagnose the connection. " + USB_DEBUGGING)
+    rows = {fields[0]: fields[1:] for line in devices.stdout.splitlines()
+            if not line.startswith(("List of devices", "*")) and len(fields := line.split()) >= 2}
     selected = probe.env("ADB_SERIAL")
-    if selected:
-        if rows.get(selected) == "device":
-            return CheckResult(name, Status.PASS, "ADB_SERIAL selects an authorized device.")
+    if selected and rows.get(selected, [""])[0] != "device":
         return CheckResult(name, Status.WARN, "ADB_SERIAL does not select an authorized device.",
-                           "Set ADB_SERIAL to an authorized serial from adb devices, or unset it. " + USB_DEBUGGING)
-    if len(rows) > 1:
+                           "Set ADB_SERIAL to an authorized USB serial from adb devices -l, or unset it. " + USB_DEBUGGING)
+    if not selected and len(rows) > 1:
         return CheckResult(name, Status.WARN, "adb sees multiple devices.",
-                           "Set ADB_SERIAL to the tablet's authorized serial before running ./install.sh.")
-    if "device" in rows.values():
-        return CheckResult(name, Status.PASS, "adb is installed and an authorized device is connected.")
-    if "unauthorized" in rows.values():
-        return CheckResult(name, Status.WARN, "adb sees an unauthorized device.", USB_DEBUGGING)
-    return CheckResult(name, Status.WARN, "adb is installed; no authorized device is connected.", USB_DEBUGGING)
+                           "Set ADB_SERIAL to the tablet's authorized USB serial before running ./install.sh.")
+    state, *transport = rows[selected] if selected else next(iter(rows.values()), [""])
+    if state != "device":
+        detail = ("adb sees an unauthorized device." if state == "unauthorized"
+                  else "adb is installed; no authorized device is connected.")
+        return CheckResult(name, Status.WARN, detail, USB_DEBUGGING)
+    if not any(field.startswith("usb:") and len(field) > 4 for field in transport):
+        return CheckResult(name, Status.WARN, "ADB authorization is present, but no USB transport was reported.",
+                           "Connect the tablet by USB; install.sh and tabdisplay.service need its USB serial.")
+    detail = ("ADB_SERIAL selects an authorized device over USB." if selected
+              else "adb is installed and an authorized device is connected over USB.")
+    return CheckResult(name, Status.PASS, detail)
 
 
 def check_build_tools(probe: SystemProbe) -> CheckResult:
