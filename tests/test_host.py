@@ -249,6 +249,7 @@ class DaemonTest(unittest.TestCase):
                           side_effect=lambda _path, _iface, method, *_: replies.get(method)), \
                 patch.object(td.subprocess, "Popen", side_effect=procs) as popen, \
                 patch.object(td.os, "set_blocking"), \
+                patch.object(td.Layout, "wait_and_apply"), \
                 (nullcontext() if real_workers else patch.object(td.threading, "Thread")), \
                 (nullcontext() if real_workers else patch.object(td.threading, "Timer")):
             yield daemon, connect, popen
@@ -697,6 +698,92 @@ class DaemonTest(unittest.TestCase):
                 if helper.returncode is None:
                     helper.kill()
 
+    def test_expired_startup_capture_is_retired_before_same_size_replacement(self):
+        args = td.build_parser().parse_args(["--no-input"])
+        old_helper, new_helper = Mock(), Mock()
+        with self.capture_handshake(args, old_helper, new_helper) as (daemon, connect, _), \
+                patch.object(td.time, "monotonic") as clock:
+            clock.return_value = 100
+            connect(3, 0)
+            retired = daemon.capture
+            daemon.on_record(retired, b"E", b"x264")
+            self.assertIsNone(daemon.client)
+            clock.return_value = retired.first_keyframe_deadline - 1
+            replacement = Mock()
+            replacement.sendall.side_effect = lambda _: setattr(clock, "return_value", retired.first_keyframe_deadline)
+            with self.assertLogs("tabdisplay", "ERROR") as logs:
+                active = daemon._attach_client(replacement, 2560, 1600, 244, "h264")
+            self.assertIn("first-keyframe timeout", logs.output[0])
+            self.assertIs(daemon.capture, active)
+            self.assertIsNot(active, retired)
+            self.assertTrue(retired.stopped)
+            old_helper.kill.assert_called_once()
+            self.assertIsNone(daemon.keyframe_timer)
+
+            body = struct.pack("<QIB", 0, 0, 1)
+            video = td.pack_msg("V", body)
+            daemon.on_record(retired, video[:5], body)
+            self.assertEqual(replacement.sendall.call_count, 1)
+            daemon.on_record(active, b"E", b"x264")
+            daemon.on_record(active, video[:5], body)
+            replacement.sendall.assert_called_with(video)
+            self.assertTrue(active.ready)
+
+    def test_obsolete_layout_cannot_hold_up_a_different_size_peer(self):
+        args = td.build_parser().parse_args(["--no-input"])
+        encoder = td.pack_msg("E", b"2:x264")
+        annex_b = b"\0\0\0\1synthetic keyframe"
+        record = td.pack_msg("V", struct.pack("<QIBQ", 0, 0, 1, 0) + annex_b)
+
+        def helper(data):
+            return subprocess.Popen(
+                [sys.executable, "-c", "import os,sys; os.write(1, bytes.fromhex(sys.argv[1])); sys.stdin.read()",
+                 data.hex()], stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0)
+
+        with helper(encoder) as original, helper(encoder + record) as replacement, \
+                self.capture_handshake(args, original, replacement, real_workers=True) as (daemon, _, _), \
+                socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen()
+            entered, release = threading.Event(), threading.Event()
+            retired_layout = daemon.layout
+
+            def wait_for_layout():
+                entered.set()
+                release.wait(6)
+
+            retired_layout.wait_and_apply.side_effect = wait_for_layout
+            with socket.create_connection(listener.getsockname(), timeout=2) as peer, \
+                    socket.create_connection(listener.getsockname(), timeout=2) as next_peer:
+                conn, _ = listener.accept()
+                next_conn, _ = listener.accept()
+                with conn, next_conn:
+                    workers = [threading.Thread(target=daemon.handle_client, args=(client,), daemon=True)
+                               for client in (conn, next_conn)]
+                    workers[0].start()
+                    try:
+                        peer.sendall(td.pack_msg("H", hello()))
+                        self.assertEqual(td.read_msg(peer)[0], "C")
+                        self.assertTrue(entered.wait(2))
+                        next_peer.sendall(td.pack_msg("H", hello(width=1280, height=800)))
+                        workers[1].start()
+                        self.assertEqual(td.read_msg(next_peer), ("C", struct.pack("<HIIB", td.VERSION, 1280, 800, 0)))
+                        self.assertEqual(td.read_msg(next_peer), ("V", struct.pack("<QIB", 0, 0, 1) + annex_b))
+                        self.assertEqual(peer.recv(1), b"")
+                        self.assertEqual(original.wait(timeout=2), 0)
+                        self.assertIsNot(daemon.layout, retired_layout)
+                        self.assertTrue(retired_layout._cancellable.is_cancelled())
+                    finally:
+                        release.set()
+                        daemon.teardown("test cleanup")
+                        for proc in (original, replacement):
+                            if proc.poll() is None:
+                                proc.kill()
+                        for worker in workers:
+                            if worker.ident is not None:
+                                worker.join(3)
+                    self.assertTrue(all(not worker.is_alive() for worker in workers))
+
     def test_pump_cleanup_runs_when_stdout_close_or_reap_raises(self):
         args = td.build_parser().parse_args(["--no-input"])
         for operation in ("stdout", "reap"):
@@ -867,10 +954,11 @@ class DaemonTest(unittest.TestCase):
                         signal_callback()
                     worker = thread.call_args.kwargs
                     if timing == "retired":
+                        retired_layout = daemon.layout
                         daemon.teardown("test retirement")
-                        reads = daemon.layout._state.call_count
+                        reads = retired_layout._state.call_count
                         worker["target"](*worker["args"])
-                        self.assertEqual(daemon.layout._state.call_count, reads)
+                        self.assertEqual(retired_layout._state.call_count, reads)
                         open_devices.assert_not_called()
                     else:
                         worker["target"](*worker["args"])
@@ -918,7 +1006,6 @@ class DaemonTest(unittest.TestCase):
         daemon = td.Daemon.__new__(td.Daemon)
         daemon.args = SimpleNamespace(size=None, codec="h264", encoder="auto")
         daemon.lock = threading.RLock()
-        daemon.layout_lock = threading.Lock()
         daemon.ack_cond = threading.Condition()
         daemon.client = daemon.linger = daemon.capture = daemon.pointer = None
         daemon.sprite = bytes(4 << 20)

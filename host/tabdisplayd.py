@@ -132,6 +132,9 @@ class Layout:
         self.bus = bus
         self.path = path
         self.default_scale = default_scale
+        self.lock = threading.Lock()
+        self._save_lock = threading.Lock()
+        self._cancellable = Gio.Cancellable()
         self.applying = False
         self.restore_pending = False
         self.settled = False    # set once the initial layout is in place
@@ -141,7 +144,11 @@ class Layout:
     def _state(self):
         return self.bus.call_sync(DC, DC_PATH, DC, "GetCurrentState", None,
                                   None, Gio.DBusCallFlags.NONE, 5000,
-                                  None).unpack()
+                                  self._cancellable).unpack()
+
+    def cancel(self):
+        with self._save_lock:
+            self._cancellable.cancel()
 
     def _note_rect(self, monitors, logical):
         sizes = {}
@@ -187,7 +194,7 @@ class Layout:
         self.virtual_spec = self.virtual_rect = None
         saw_virtual = False
         deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
+        while not self._cancellable.is_cancelled() and time.monotonic() < deadline:
             serial, monitors, logical, _ = self._state()
             if any(self._virtual(m[0]) for lm in logical for m in lm[5]):
                 saw_virtual = True
@@ -195,6 +202,8 @@ class Layout:
                 if self._apply(serial, monitors, logical):
                     return True
             time.sleep(0.1)
+        if self._cancellable.is_cancelled():
+            return False
         if saw_virtual:
             log.warning("initial layout is still pending for the virtual monitor")
         else:
@@ -229,10 +238,12 @@ class Layout:
                 DC, DC_PATH, DC, "ApplyMonitorsConfig",
                 GLib.Variant("(uua(iiduba(ssa{sv}))a{sv})",
                              (serial, 1, out, {})),
-                None, Gio.DBusCallFlags.NONE, 5000, None)
+                None, Gio.DBusCallFlags.NONE, 5000, self._cancellable)
             log.info("layout applied: %s",
                      [(lm[5][0][0], lm[0], lm[1], round(lm[2], 3)) for lm in out])
         except GLib.Error as exc:
+            if self._cancellable.is_cancelled():
+                return False
             log.warning("could not apply layout (%s)", exc.message)
             if saved and exc.matches(Gio.dbus_error_quark(), Gio.DBusError.INVALID_ARGS):
                 # A stale arrangement (e.g. overlapping) must not block the
@@ -249,11 +260,14 @@ class Layout:
         return True
 
     def _save(self, data):
-        os.makedirs(os.path.dirname(self.path), exist_ok=True)
-        tmp = self.path + ".tmp"
-        with open(tmp, "w") as fh:
-            json.dump(data, fh, indent=1)
-        os.replace(tmp, self.path)
+        with self._save_lock:
+            if self._cancellable.is_cancelled():
+                return
+            os.makedirs(os.path.dirname(self.path), exist_ok=True)
+            tmp = self.path + ".tmp"
+            with open(tmp, "w") as fh:
+                json.dump(data, fh, indent=1)
+            os.replace(tmp, self.path)
 
     def remember(self):
         """Record the current arrangement (called on MonitorsChanged)."""
@@ -589,7 +603,6 @@ class Daemon:
         self.record_limit = record_limit
         self.bus = Gio.bus_get_sync(Gio.BusType.SESSION)
         self.layout = Layout(self.bus, args.layout_file, args.scale)
-        self.layout_lock = threading.Lock()
         self.lock = threading.RLock()
         self.capture = None
         self.client = None
@@ -619,15 +632,15 @@ class Daemon:
                              daemon=True).start()
 
     def _remember_layout(self, capture):
-        with self.layout_lock:
+        with capture.layout.lock:
             if self.capture is capture:
-                self.layout.remember()
+                capture.layout.remember()
                 with self.lock:
                     if self.capture is capture:
                         self._open_input_if_ready(capture)
 
     def _open_input_if_ready(self, capture):
-        spec = self.layout.virtual_spec
+        spec = capture.layout.virtual_spec
         if self.pending_input_dpi is not None and spec:
             dpi, self.pending_input_dpi = self.pending_input_dpi, None
             self.input = inputdev.open_devices(*capture.size, dpi, spec)
@@ -830,23 +843,18 @@ class Daemon:
         if self.args.size:
             width, height = self.args.size
         try:
-            with self.lock:
-                capture = self.capture
-                reuse = capture is not None and capture.size == (width, height) and capture.codec == codec
-                if reuse:
-                    self._attach_client(conn, width, height, dpi, codec)
-            if not reuse:
-                with self.layout_lock:
-                    capture = self._attach_client(conn, width, height, dpi, codec)
-                    if capture is not None:
-                        self.layout.wait_and_apply()
-                        with self.lock:
-                            if self.capture is capture and not self.args.no_input:
-                                self._open_input_if_ready(capture)
+            capture = self._attach_client(conn, width, height, dpi, codec)
+            if capture is not None:
+                with capture.layout.lock:
+                    if self.capture is capture:
+                        capture.layout.wait_and_apply()
+                    with self.lock:
+                        if self.capture is capture and not self.args.no_input:
+                            self._open_input_if_ready(capture)
         except Exception as exc:
-            log.error("could not start the display: %s", exc)
             with self.lock:
                 if self.client is conn:
+                    log.error("could not start the display: %s", exc)
                     self.teardown("startup failed")
             conn.close()
             return
@@ -875,13 +883,18 @@ class Daemon:
                     for cached in (self.sprite, self.pointer):
                         if cached:
                             conn.sendall(cached)
-                    self.sent = self.acked = 0
-                    self.capture_times.clear()
-                    self.client_synced = False
-                    self.keyframe_sending = False
-                    self.client = conn
-                    if self.capture is None:
-                        self.pointer = None
+                    capture = self.capture
+                    expired = (capture is not None and not capture.ready
+                               and capture.first_keyframe_deadline is not None
+                               and time.monotonic() >= capture.first_keyframe_deadline)
+                    if not expired:
+                        self._publish_client(conn)
+                if expired:
+                    why = "first-keyframe timeout: tdcap did not deliver a keyframe in time"
+                    log.error("%s", why)
+                    self.teardown(why, kill=True)
+                    with self.ack_cond:
+                        self._publish_client(conn)
                 if self.capture is None:
                     capture = Capture(self.bus, self.args, width, height,
                                       self.layout, self.on_record,
@@ -897,9 +910,19 @@ class Daemon:
                         if not self.client_synced:
                             self._arm_keyframe_deadline(self.capture, conn)
                     self.capture.command("idr")
-            except Exception:
+            except Exception as exc:
+                log.error("could not start the display: %s", exc)
                 self.teardown("startup failed")
                 raise
+
+    def _publish_client(self, conn):
+        self.sent = self.acked = 0
+        self.capture_times.clear()
+        self.client_synced = False
+        self.keyframe_sending = False
+        self.client = conn
+        if self.capture is None:
+            self.pointer = None
 
     def _read_client(self, conn):
         try:
@@ -998,7 +1021,7 @@ class Daemon:
             why = f"{phase} timeout: tdcap did not deliver a keyframe in time"
         self.teardown(why, unsynced=(capture, client))
 
-    def teardown(self, why, *, unsynced=None):
+    def teardown(self, why, *, unsynced=None, kill=False):
         with self.lock:
             with self.ack_cond:
                 if unsynced is not None:
@@ -1015,6 +1038,9 @@ class Daemon:
                 self.ack_cond.notify_all()
             if unsynced is not None:
                 log.error("%s", why)
+            if capture is not None and capture.layout is self.layout:
+                capture.layout.cancel()
+                self.layout = Layout(self.bus, self.args.layout_file, self.args.scale)
             if self.linger is not None:
                 self.linger.cancel()
                 self.linger = None
@@ -1036,7 +1062,7 @@ class Daemon:
                     log.exception("could not close tablet connection")
             if capture is not None:
                 log.info("removing the virtual monitor (%s)", why)
-                if unsynced is not None:
+                if unsynced is not None or kill:
                     capture.stop(kill=True)
                 else:
                     capture.stop()

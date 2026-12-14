@@ -236,12 +236,13 @@ class RunReport:
             data = json.loads(path.read_text())
             require_report_fields(data, machine_facts=FACTS_SCHEMA, artifacts_dir=str,
                                   outcomes=[OUTCOME_SCHEMA], service_restore_errors=[str])
+            validate_saved_outcomes(data["outcomes"], data["machine_facts"])
             outcomes = []
             for item in data["outcomes"]:
                 for group in ("tablet_stats", "synthetic_stats"):
                     item[group] = [StatsSample.from_dict(sample) for sample in item[group]]
                 outcomes.append(CheckOutcome(**item))
-        except (KeyError, TypeError, ValueError) as exc:
+        except (KeyError, TypeError, ValueError, ArithmeticError) as exc:
             raise ValueError("Incompatible report schema; start a new report.") from exc
         return cls(data["machine_facts"], data["artifacts_dir"], outcomes, data["service_restore_errors"])
 
@@ -280,6 +281,82 @@ class CheckSpec:
     category: str
     title: str
     run: Callable
+    requires_tablet: bool = False
+    logs: tuple[str, ...] = ()
+    screenshots: tuple[str, ...] = ()
+    benchmark: bool = False
+
+
+def validate_saved_outcomes(outcomes, facts):
+    specs = {spec.id: spec for spec in CHECKS}
+    seen = set()
+    identity = hardware_identity(facts)
+    for outcome in outcomes:
+        spec = specs[outcome["id"]]
+        if spec.number != outcome["number"] or spec.id in seen:
+            raise ValueError("inconsistent check identity")
+        seen.add(spec.id)
+        attempt = {key: outcome[key] for key in ATTEMPT_SCHEMA}
+        if not outcome["attempts"] or outcome["attempts"][-1] != attempt:
+            raise ValueError("outcome does not match its latest attempt")
+        for attempt in outcome["attempts"]:
+            if attempt["status"] == "pass":
+                validate_saved_pass(spec, attempt, facts, identity)
+
+
+def validate_saved_pass(spec, attempt, facts, identity):
+    provenance = attempt["identity"]
+    if (not facts["git_commit"] or provenance["commit"] != facts["git_commit"]
+            or any(provenance[key] != identity[key] for key in ("host", "gpu"))
+            or not set(provenance["backend"]).issubset(facts["encoder_backend"])):
+        raise ValueError("pass is from a different build or host")
+    if spec.requires_tablet:
+        serial = identity["tablet_serial"]
+        if not serial or provenance["tablet_serial"] != serial or (attempt["tablet"] or {}).get("serial") != serial:
+            raise ValueError("pass is from a different tablet")
+    artifacts = set(attempt["artifacts"])
+    if not set(spec.logs).issubset(Path(path).name for path in artifacts):
+        raise ValueError("pass is missing required check artifacts")
+    screenshots = attempt["screenshots"]
+    if (not set(screenshots).issubset(artifacts)
+            or not set(spec.screenshots).issubset(Path(path).name for path in screenshots)):
+        raise ValueError("pass is missing required screenshots")
+    for group in ("tablet_stats", "synthetic_stats"):
+        if any(sample["log_path"] not in artifacts for sample in attempt[group]):
+            raise ValueError("pass stats do not reference a saved log")
+    if spec.benchmark:
+        validate_saved_benchmark(attempt["measurements"], artifacts)
+
+
+def validate_saved_benchmark(measurements, artifacts):
+    for backend in ("vaapi", "x264"):
+        trial = measurements[backend]
+        windows = trial["windows"]
+        start, end = trial["workload"]["start"], trial["workload"]["end"]
+        if (len(windows) != trial["complete_windows"] or len(windows) < MIN_MOTION_WINDOWS
+                or "error" in trial):
+            raise ValueError("pass is missing complete motion windows")
+        samples, rates, durations = [], [], []
+        for window in windows:
+            sample = StatsSample.from_dict(window["stats"])
+            if (not start <= window["start"] < window["end"] <= end
+                    or not window["ack_count"] > 0 or sample.backend != backend
+                    or sample.log_path not in artifacts or Path(sample.log_path).name != f"{backend}.log"
+                    or window["cpu_seconds"].keys() != {"tdcap", "tabdisplayd"}):
+                raise ValueError("inconsistent motion window evidence")
+            start = window["end"]
+            samples.append(sample)
+            durations.append(window["end"] - window["start"])
+            rates.append(window["ack_count"] / durations[-1])
+        elapsed = sum(durations)
+        cpu = {name: 100 * sum(window["cpu_seconds"][name] for window in windows) / elapsed
+               for name in ("tdcap", "tabdisplayd")}
+        if (any(trial[key] != value for key, value in benchmark_measurements(samples).items())
+                or trial["min_window_acks_per_second"] != min(rates)
+                or trial["cpu_percent_of_one_core"] != cpu
+                or trial["acks_per_second"] != sum(window["ack_count"] for window in windows) / elapsed
+                or (backend == "vaapi" and (not meets_baseline(trial) or min(rates) < VAAPI_MIN_ACKS_PER_SECOND))):
+            raise ValueError("motion measurements do not support a pass")
 
 
 def parse_stats(text: str, peer_type="tablet", *, log_path=None, backend="unknown") -> list[StatsSample]:
@@ -1500,26 +1577,48 @@ CAPTURE = "Laptop — capture helper (GNOME and VAAPI)"
 DAEMON = "Laptop and tablet — daemon"
 TABLET = "Tablet — Android app and wire v5"
 CHECKS = (
-    CheckSpec(1, "repeated-eof", CAPTURE, "Repeated EOF, idle and mid-write", check_repeated_eof),
-    CheckSpec(2, "clean-shutdown", CAPTURE, "Clean shutdown without leftover process or node", check_clean_shutdown),
-    CheckSpec(3, "codecs-dmabuf", CAPTURE, "H.264 and HEVC encoding and DMA-BUF", check_codecs_dmabuf),
-    CheckSpec(4, "cursor-metadata", CAPTURE, "Overlay and embedded cursor alpha, hotspot, visibility, and hidden reconnect", check_cursor),
-    CheckSpec(5, "reconnect-resize", DAEMON, "Same-size and changed-size reconnect", check_reconnect),
-    CheckSpec(6, "idle-and-stalled-write", DAEMON, "Idle connection and stalled-write timeout", check_idle_stall),
-    CheckSpec(7, "hotplug-layout", DAEMON, "Monitor hotplug and layout restore", check_hotplug),
-    CheckSpec(8, "input-mapping", DAEMON, "Startup and late touch and pen mapping", check_input),
-    CheckSpec(9, "adb-reverse-recovery", DAEMON, "ADB reverse after USB unplug and replug", check_reverse),
-    CheckSpec(10, "idle-refinement-rc", DAEMON, "VBR and CBR idle refinement", check_refinement),
-    CheckSpec(11, "build-install-together", TABLET, "Build and install daemon and APK together (prerequisite; runs first)", check_install),
-    CheckSpec(12, "version-mismatch", TABLET, "Both v4/v5 version mismatches", check_versions),
-    CheckSpec(13, "pointer-placement", TABLET, "Pointer after resize, surface recreation, and reconnect", check_pointer),
-    CheckSpec(14, "tablet-decode-codecs", TABLET, "H.264, HEVC, and low-latency decoding", check_tablet_codecs),
-    CheckSpec(15, "decoder-buffer-limit", TABLET, "8 MiB input and over-limit recovery", check_decoder_limit),
-    CheckSpec(16, "charger-disconnect-api34", TABLET, "Charger disconnect on API 34", check_charger),
-    CheckSpec(17, "motion-benchmark", "All", "VAAPI baseline and x264 motion comparison: fps, ACK latency, and CPU", check_motion),
-    CheckSpec(18, "shm-x264", "Encoder and peer compatibility", "Mutter shared-memory capture with x264", check_shm_x264),
-    CheckSpec(19, "forced-x264", "Encoder and peer compatibility", "Forced x264 stream decoded on the tablet", check_forced_x264),
-    CheckSpec(20, "hevc-refusal", "Encoder and peer compatibility", "HEVC-only peer refused without interrupting the existing tablet", check_hevc_refusal),
+    CheckSpec(1, "repeated-eof", CAPTURE, "Repeated EOF, idle and mid-write", check_repeated_eof,
+              logs=("daemon.log", "idle-peer-1.log", "idle-peer-2.log", "midwrite-peer-1.log", "midwrite-peer-2.log",
+                    "midwrite-motion-1.log", "midwrite-motion-2.log", "recovery-peer.log")),
+    CheckSpec(2, "clean-shutdown", CAPTURE, "Clean shutdown without leftover process or node", check_clean_shutdown,
+              logs=("daemon.log", "peer.log", "tdcap-processes.log", "pipewire-nodes.log")),
+    CheckSpec(3, "codecs-dmabuf", CAPTURE, "H.264 and HEVC encoding and DMA-BUF", check_codecs_dmabuf,
+              logs=("h264.log", "hevc.log", "h264-peer.log", "hevc-peer.log")),
+    CheckSpec(4, "cursor-metadata", CAPTURE, "Overlay and embedded cursor alpha, hotspot, visibility, and hidden reconnect",
+              check_cursor, requires_tablet=True, logs=("overlay.log", "embedded.log")),
+    CheckSpec(5, "reconnect-resize", DAEMON, "Same-size and changed-size reconnect", check_reconnect,
+              requires_tablet=True, logs=("daemon.log", "changed-size.log", "original-size-peer.log",
+                                          "changed-size-peer.log", "tablet-recovery.log")),
+    CheckSpec(6, "idle-and-stalled-write", DAEMON, "Idle connection and stalled-write timeout", check_idle_stall,
+              requires_tablet=True, logs=("idle.log", "stall.log", "stalled-write-recovery.log")),
+    CheckSpec(7, "hotplug-layout", DAEMON, "Monitor hotplug and layout restore", check_hotplug,
+              requires_tablet=True, logs=("daemon.log", "saved-layout.json")),
+    CheckSpec(8, "input-mapping", DAEMON, "Startup and late touch and pen mapping", check_input,
+              requires_tablet=True, logs=("startup.log", "late.log", "startup-inputwatch.log", "late-inputwatch.log")),
+    CheckSpec(9, "adb-reverse-recovery", DAEMON, "ADB reverse after USB unplug and replug", check_reverse,
+              requires_tablet=True, logs=("daemon.log", "reverse-list.log")),
+    CheckSpec(10, "idle-refinement-rc", DAEMON, "VBR and CBR idle refinement", check_refinement,
+              requires_tablet=True, logs=("vbr.log", "cbr.log")),
+    CheckSpec(11, "build-install-together", TABLET, "Build and install daemon and APK together (prerequisite; runs first)",
+              check_install, requires_tablet=True, logs=("host-build.log", "apk-build.log", "apk-install.log", "daemon.log")),
+    CheckSpec(12, "version-mismatch", TABLET, "Both v4/v5 version mismatches", check_versions,
+              requires_tablet=True, logs=("daemon.log", "v5-recovery.log", "v4-rejection.log", "v5-android-recovery.log")),
+    CheckSpec(13, "pointer-placement", TABLET, "Pointer after resize, surface recreation, and reconnect", check_pointer,
+              requires_tablet=True, logs=("daemon.log",), screenshots=("resize.png", "surface-recreation.png", "reconnect.png")),
+    CheckSpec(14, "tablet-decode-codecs", TABLET, "H.264, HEVC, and low-latency decoding", check_tablet_codecs,
+              requires_tablet=True, logs=("h264.log", "hevc.log", "h264-logcat.log", "hevc-logcat.log")),
+    CheckSpec(15, "decoder-buffer-limit", TABLET, "8 MiB input and over-limit recovery", check_decoder_limit,
+              requires_tablet=True, logs=("source-keyframe.log", "decoder-limit-logcat.log")),
+    CheckSpec(16, "charger-disconnect-api34", TABLET, "Charger disconnect on API 34", check_charger,
+              requires_tablet=True, logs=("daemon.log", "android-api.log", "charger-logcat.log")),
+    CheckSpec(17, "motion-benchmark", "All", "VAAPI baseline and x264 motion comparison: fps, ACK latency, and CPU",
+              check_motion, requires_tablet=True, logs=("vaapi.log", "x264.log"), benchmark=True),
+    CheckSpec(18, "shm-x264", "Encoder and peer compatibility", "Mutter shared-memory capture with x264", check_shm_x264,
+              requires_tablet=True, logs=("shm-x264.log",)),
+    CheckSpec(19, "forced-x264", "Encoder and peer compatibility", "Forced x264 stream decoded on the tablet", check_forced_x264,
+              requires_tablet=True, logs=("forced-x264.log",)),
+    CheckSpec(20, "hevc-refusal", "Encoder and peer compatibility", "HEVC-only peer refused without interrupting the existing tablet",
+              check_hevc_refusal, requires_tablet=True, logs=("hevc-refusal.log",)),
 )
 
 

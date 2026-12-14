@@ -4,6 +4,7 @@ import struct
 import subprocess
 import unittest
 from contextlib import nullcontext
+from dataclasses import replace
 from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -219,19 +220,39 @@ class StatsTest(unittest.TestCase):
 
 
 class ReportTest(unittest.TestCase):
-    def sample_report(self, root):
+    def sample_report(self, root, specs=None):
         facts = hw.machine_facts(FakeRunner(), "tablet")
         facts["gpu"]["render_nodes"]["/dev/dri/renderD128"] = {"device_path": "/sys/device"}
-        sample, = hw.parse_stats(STAT)
+        specs = specs or [spec for spec in hw.CHECKS if spec.id == "motion-benchmark"]
         report = hw.RunReport(facts, str(root))
-        report.record(hw.CheckOutcome(
-            17, "motion-benchmark", "pass", tablet_stats=[sample], screenshots=["resize.png"],
-            measurements={"vaapi": {"fps": 60.0, "windows": [
-                {"start": 1.0, "end": 6.0, "ack_count": 300, "cpu_seconds": {"tdcap": 1.0},
-                 "stats": sample.to_dict()}]}},
-            identity={**hw.hardware_identity(facts), "commit": facts["git_commit"], "backend": ["vaapi"]},
-            tablet=facts["tablet"],
-        ))
+        for spec in specs:
+            artifacts = [f"{spec.number}/{name}" for name in spec.logs]
+            screenshots = [f"{spec.number}/screenshots/{name}" for name in spec.screenshots]
+            measurements, samples, backends = {}, [], []
+            if spec.id == "motion-benchmark":
+                for backend in ("vaapi", "x264"):
+                    backends.append(backend)
+                    sample, = hw.parse_stats(STAT, backend=backend, log_path=f"{spec.number}/{backend}.log")
+                    samples.append(sample)
+                    measurements[backend] = {
+                        **hw.benchmark_measurements([sample]),
+                        "workload": {"start": 1.0, "end": 11.0},
+                        "complete_windows": 2,
+                        "windows": [
+                            {"start": start, "end": start + 5.0, "ack_count": 300,
+                             "cpu_seconds": {"tdcap": 1.0, "tabdisplayd": 0.5}, "stats": sample.to_dict()}
+                            for start in (1.0, 6.0)
+                        ],
+                        "min_window_acks_per_second": 60.0,
+                        "acks_per_second": 60.0,
+                        "cpu_percent_of_one_core": {"tdcap": 20.0, "tabdisplayd": 10.0},
+                    }
+            report.record(hw.CheckOutcome(
+                spec.number, spec.id, "pass", tablet_stats=samples, screenshots=screenshots,
+                artifacts=artifacts + screenshots, measurements=measurements,
+                identity={**hw.hardware_identity(facts), "commit": facts["git_commit"], "backend": backends},
+                tablet=facts["tablet"],
+            ))
         return report
 
     def test_report_round_trip_and_atomic_overwrite(self):
@@ -316,8 +337,8 @@ class ReportTest(unittest.TestCase):
                     resumed = ["--resume", str(output), "--only", "1", "--serial", "tablet"]
                     self.assertEqual(hw.main(resumed, FakeRunner(), say=printed.append), 0)
                     self.assertEqual(hw.main(resumed, FakeRunner(), say=printed.append), 0)
+                    report = hw.RunReport.load(output)
                 self.assertEqual(handler.call_count, 2)
-                report = hw.RunReport.load(output)
                 result, = report.outcomes
                 self.assertEqual(result.status, "pass")
                 self.assertEqual([attempt["status"] for attempt in result.attempts], [initial, "pass"])
@@ -431,7 +452,7 @@ class ReportTest(unittest.TestCase):
         pending = hw.CheckSpec(18, "shm-x264", "test", "pending", Mock(return_value="passed"))
         with TemporaryDirectory() as root, patch.object(hw, "CHECKS", (spec, pending)):
             path = Path(root) / "report.json"
-            self.sample_report(root).save(path)
+            self.sample_report(root, [spec]).save(path)
             baseline = path.read_bytes()
             for keys, invalid in (
                 (("service_restore_errors",), [{}]),
@@ -471,6 +492,68 @@ class ReportTest(unittest.TestCase):
                     self.assertEqual(runner.commands, [])
             spec.run.assert_not_called()
             pending.run.assert_not_called()
+
+    def test_resume_requires_consistent_pass_evidence_for_every_registered_check(self):
+        specs = tuple(replace(spec, run=Mock()) for spec in hw.CHECKS)
+        with TemporaryDirectory() as root, patch.object(hw, "CHECKS", specs):
+            report = self.sample_report(root, specs)
+            path = Path(root) / "report.json"
+            report.save(path)
+            original = path.read_bytes()
+            self.assertEqual(hw.RunReport.load(path), report)
+            lines = []
+            with patch.object(hw, "gpu_facts", return_value=report.machine_facts["gpu"]):
+                self.assertEqual(hw.main(["--resume", str(path)], FakeRunner(), say=lines.append), 0)
+            self.assertIn("20 passed", lines[-1])
+            self.assertEqual(path.read_bytes(), original)
+            baseline = json.loads(original)
+
+            def reject(number, key, value, *, latest=True):
+                data = json.loads(original)
+                outcome = data["outcomes"][number - 1]
+                outcome[key] = value
+                if latest:
+                    outcome["attempts"][-1][key] = value
+                path.write_text(json.dumps(data))
+                before = path.read_bytes()
+                runner, printed = FakeRunner(), []
+                self.assertEqual(hw.main(["--resume", str(path), "--only", str(number)],
+                                         runner, say=printed.append), 1)
+                self.assertIn("Incompatible report schema; start a new report.", printed[-1])
+                self.assertEqual(path.read_bytes(), before)
+                self.assertEqual(runner.commands, [])
+
+            for spec in specs:
+                with self.subTest(check=spec.id, error="missing log"):
+                    outcome = baseline["outcomes"][spec.number - 1]
+                    self.assertTrue(spec.logs)
+                    missing = f"{spec.number}/{spec.logs[0]}"
+                    reject(spec.number, "artifacts", [path for path in outcome["artifacts"] if path != missing])
+                with self.subTest(check=spec.id, error="wrong revision"):
+                    reject(spec.number, "identity", {**outcome["identity"], "commit": "different"})
+                with self.subTest(check=spec.id, error="contradictory latest attempt"):
+                    reject(spec.number, "status", "fail", latest=False)
+
+            reject(17, "attempts", [], latest=False)
+            reject(17, "number", 16, latest=False)
+            reject(17, "id", "unknown", latest=False)
+            reject(17, "measurements", {})
+            reject(17, "identity", {**baseline["outcomes"][16]["identity"], "host": "different"})
+            reject(13, "screenshots", baseline["outcomes"][12]["screenshots"][:-1])
+            reject(13, "identity", {**baseline["outcomes"][12]["identity"], "tablet_serial": "different"})
+            for spec in specs:
+                spec.run.assert_not_called()
+
+    def test_incomplete_failed_attempt_can_resume_without_claiming_its_evidence(self):
+        with TemporaryDirectory() as root:
+            path = Path(root) / "report.json"
+            report = self.sample_report(root)
+            outcome, = report.outcomes
+            report.outcomes.clear()
+            report.record(replace(outcome, status="fail", attempts=[], measurements={"vaapi": {"error": "failed"}}))
+            report.save(path)
+            self.assertEqual(hw.RunReport.load(path), report)
+            self.assertIn(17, [spec.number for spec in hw.selected_checks({17}, 1, report.outcomes)])
 
     def test_host_only_warns_before_stopping_user_service(self):
         service = ("systemctl", "--user")
@@ -512,10 +595,10 @@ class ReportTest(unittest.TestCase):
                 )):
                     self.assertEqual(hw.main(["--output", str(path), "--artifacts-dir", root, *explicit],
                                              runner, say=lambda _: None), 0)
+                    self.assertIsNone(hw.RunReport.load(path).machine_facts["tablet"])
                 host.assert_called_once()
                 self.assertEqual([cmd for cmd in runner.commands if cmd[0] == "adb"], [("adb", "devices", "-l")])
                 self.assertNotIn(("./gradlew", "assembleDebug"), runner.commands)
-                self.assertIsNone(hw.RunReport.load(path).machine_facts["tablet"])
 
     def test_prerequisite_runs_before_filtered_check_and_prevents_checks_on_failure(self):
         for prerequisite_status in ("pass", "fail"):
@@ -558,7 +641,7 @@ class ReportTest(unittest.TestCase):
                         patch.object(hw.CheckSession, "daemon", return_value=nullcontext(Path("daemon.log"))), \
                         patch.object(hw, "wait_stream", side_effect=OSError("Default playback failed")):
                     self.assertEqual(hw.main(args, runner, say=lambda _: None), exit_code)
-                outcomes = hw.RunReport.load(output).outcomes
+                    outcomes = hw.RunReport.load(output).outcomes
                 self.assertEqual([(outcome.id, outcome.status) for outcome in outcomes],
                                  [("forced-x264", "pass"), ("build-install-together", "fail")])
                 self.assertEqual(outcomes[1].detail, "Default playback failed")
@@ -573,7 +656,7 @@ class ReportTest(unittest.TestCase):
             with patch.object(hw, "CHECKS", (spec,)):
                 self.assertEqual(hw.main(["--output", str(path), "--artifacts-dir", root],
                                          runner, say=lambda _: None), 0)
-            error, = hw.RunReport.load(path).service_restore_errors
+                error, = hw.RunReport.load(path).service_restore_errors
             self.assertIn("Could not restart tabdisplay.service", error)
 
     def test_samples_are_classified_by_daemon_peer_not_log_text(self):
