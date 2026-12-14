@@ -12,15 +12,15 @@ Plug the tablet in: a monitor appears in Settings → Displays and the tablet
 shows it. Unplug: the monitor goes away and its windows return to the laptop.
 
 Touching the tablet works as a touchscreen (multitouch gestures included) and
-the stylus as a pen tablet: pressure, tilt, hover, side button, eraser. A hand
-resting on the glass is ignored while the pen is near.
+the stylus as a pen tablet: pressure, tilt, hover, side button, eraser. The
+Android app suppresses finger events while it sees the pen in range.
 
 | Piece | What it does |
 |---|---|
 | `host/tabdisplayd.py` | Daemon: adb link, virtual monitor lifecycle, layout, stream relay, stats |
 | `host/tdcap.c` | PipeWire screencast → VAAPI encoder, zero-copy; paces frames to 60 Hz |
 | `host/inputdev.py` | Virtual touchscreen and pen (uinput) fed by the tablet's touch and stylus |
-| `host/scrub.py` | Forces a repaint to clear a mutter stale-pointer bug |
+| `host/scrub.py` | Uses an Xwayland repaint to mitigate stale pointer images |
 | `android/` | Receiver app (`DisplayActivity`, `Wire`) |
 | `install.sh` | Builds everything, installs the udev rule and systemd user service |
 | `bench/` | Load generator, fake client, and capture probes |
@@ -37,8 +37,8 @@ sudo apt-get install -y build-essential pkg-config adb python3-gi gir1.2-glib-2.
     libx11-6 libxfixes3
 ```
 
-Use the distro's `python3` with these system packages, not a virtual
-environment or a separately installed interpreter.
+The Python commands below use `/usr/bin/python3` so they can load the
+distro's PyGObject packages.
 The GTK bench tools also need `gir1.2-gtk-4.0`.
 
 Android app: JDK 17 and Android SDK Platform 34 and Build-Tools 34.0.0.
@@ -47,14 +47,21 @@ Tablet: USB debugging on, this computer authorised.
 
 ## Install
 
+With the tablet plugged in:
+
 ```sh
-./install.sh              # tablet plugged in
-./install.sh --remove     # undo the service and udev rule
+./install.sh
 ```
 
 After that the service starts when this tablet (matched by USB serial) is
 plugged in and stops when it is unplugged.
 Logs: `journalctl --user -u tabdisplay -f`.
+
+To remove the service and udev rule:
+
+```sh
+./install.sh --remove
+```
 
 ## Run by hand
 
@@ -62,41 +69,57 @@ Stop the user service first if it is already running; it uses port 7070.
 
 ```sh
 make -C host
-python3 host/tabdisplayd.py --help
-python3 host/tabdisplayd.py --serial "$(adb get-serialno)"
+/usr/bin/python3 host/tabdisplayd.py --help
+/usr/bin/python3 host/tabdisplayd.py --serial "$(adb get-serialno)"
 ```
 
 Useful options: `--no-input` (display only), `--scale 1.75` (initial display scale), `--cursor embedded`
 (pointer inside the video instead of drawn by the tablet), `--codec hevc`,
 `--size 1920x1200` (render smaller, tablet scales up), `--rc vbr --bitrate 20000`.
 
-Position and scale set in Settings → Displays are remembered in
-`~/.config/tabdisplay/layout.json` and restored on the next plug.
+Position and scale set in Settings → Displays are restored on the next plug.
+The layout is saved to `~/.config/tabdisplay/layout.json` by default;
+`XDG_CONFIG_HOME` changes the config directory and `--layout-file` overrides
+the path.
 
-Every 5 s the daemon logs frame rate, bitrate and the time from a frame being
-captured to the tablet handing it to its display.
+Every 5 s the daemon logs frame rate, bitrate and latency from PipeWire
+arrival to host receipt of the tablet's decoder-release acknowledgement.
+This includes the acknowledgement's return trip, not panel scan-out.
 
 ## Test
+
+### Build and unit tests
 
 Build and unit-test without a tablet or compositor, from the repo root:
 
 ```sh
 make -C host
-python3 -m unittest discover -s tests
+/usr/bin/python3 -m unittest discover -s tests
 (cd android && ./gradlew assembleDebug testDebugUnitTest)
 ```
 
-For video end to end without a tablet, run the following in separate
-terminals on a supported GNOME Wayland session with VAAPI. Start the client
-after the daemon logs that it is listening:
+### Host streaming smoke test
+
+On a supported GNOME Wayland session with VAAPI, stop the user service if it
+is running so port 7070 is free. Run these commands in separate terminals;
+start the client after the daemon logs that it is listening:
 
 ```sh
-python3 host/tabdisplayd.py --no-adb --no-input
-python3 bench/fakeclient.py 5
+/usr/bin/python3 host/tabdisplayd.py --no-adb --no-input
+/usr/bin/python3 bench/fakeclient.py 5
 ```
 
-To check touch and pen, start the app with input enabled and wait for its
-virtual monitor to appear. Run `python3 bench/inputwatch.py meta` on the host,
+`fakeclient.py` exercises host capture, encoding, and wire framing. Expect
+a nonzero `V` count and `first frame is a keyframe: True`. It does not decode
+or display pixels; verify end-to-end video on the tablet.
+
+### Tablet input check
+
+Stop the smoke-test daemon and use the normal daemon or service with input
+enabled; the `--no-input` example above cannot replay events. With an attached,
+authorised tablet and `gir1.2-gtk-4.0` installed, wait for the app's virtual
+monitor. Run `/usr/bin/python3 bench/inputwatch.py meta` on the host (replace
+`meta` if needed to match the monitor's connector, model, or manufacturer),
 then touch and draw on the tablet.
 
 ## Wire protocol (v4)
@@ -109,7 +132,8 @@ mismatch is refused at the hello.
 For a wire change, bump `VERSION` in `host/tabdisplayd.py` and `Wire.java`,
 rebuild the daemon and app together, then reinstall the APK.
 
-The daemon listens on `127.0.0.1` only; the stream is unauthenticated.
+The daemon listens on `127.0.0.1` by default. Although `--bind` can override
+that, keep the unauthenticated stream on loopback.
 
 ## License
 
