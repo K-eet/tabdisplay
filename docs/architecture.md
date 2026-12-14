@@ -1,10 +1,18 @@
-# Rebuild on mutter virtual monitors — notes, 2026-11-11
+# Architecture
 
-Hardware: ThinkPad (Ryzen 5 7530U, Radeon "Barcelo", Mesa 25.2), GNOME Shell
-46 / mutter 46.2 on Wayland; Galaxy Tab S7 FE (SM-T733, Snapdragon 778G,
-2560×1600 @ 60 Hz, Android 14), USB 2.0 via adb.
+The host daemon creates a Mutter virtual monitor when the Android client
+sends its display size, and tears the monitor down when the client goes away.
+`tdcap` takes PipeWire frames through VAAPI colour conversion and encoding
+without a CPU read-back. The daemon relays the encoded frames over TCP on
+`adb reverse`; Android's MediaCodec decodes them into a SurfaceView. Frame
+acknowledgements measure latency and bound the number of frames in flight.
+See the [README](../README.md) for setup and the wire format.
 
 ## Measurements
+
+Measured November 2026 on a ThinkPad (Ryzen 5 7530U, Radeon "Barcelo", Mesa 25.2), GNOME Shell
+46 / mutter 46.2 on Wayland; Galaxy Tab S7 FE (SM-T733, Snapdragon 778G,
+2560×1600 @ 60 Hz, Android 14), USB 2.0 via adb.
 
 Load: `bench/motion.py`, full-screen scrolling text on the tablet's monitor.
 
@@ -13,7 +21,7 @@ Load: `bench/motion.py`, full-screen scrolling text on the tablet's monitor.
 | Frame rate under load | 44–46 fps | 60.0 fps |
 | Frame rate the compositor could give the app | 45 fps | not limited by us |
 | Frames dropped | — | 0 |
-| Capture → tablet hands frame to display, p50 | not instrumented; 100–150 ms estimated in `phase5_log.md` | 36–41 ms |
+| Capture → tablet hands frame to display, p50 | not instrumented; cursor lag estimated at 100–150 ms | 36–41 ms |
 | same, p95 | — | 50–57 ms |
 
 "Capture → display" is measured by the tablet acknowledging each frame, so it
@@ -45,6 +53,14 @@ ffmpeg read it and uploaded it to the GPU again. `write` alone was
 
 `org.gnome.Mutter.ScreenCast.RecordVirtual` creates a monitor whose frames are
 dmabufs. `tdcap` imports each one into VAAPI, converts and encodes on the GPU.
+ScreenCast is a private API: changing GNOME versions can change its behaviour
+or break compatibility.
+
+Mutter's cursor metadata mode can deliver a cursor-only buffer even when
+the desktop has not repainted. The daemon forwards position and sprite as
+separate wire records, letting Android draw the pointer without waiting for
+video encode and decode. The tradeoff is that the pointer can get ahead of
+the content it is dragging, which still travels through the video path.
 
 ## mutter 46 behaviours that had to be worked around
 
@@ -90,14 +106,14 @@ All found by measurement and then confirmed in mutter 46.2's source.
    `monitors.xml` never matches. The daemon stores and re-applies scale and
    position itself.
 
-## Installed and verified (same day, later)
+## Install and reconnect measurements
 
-`./install.sh` run. Started by udev through the systemd user service: 60.0 fps
+When started by udev through the systemd user service: 60.0 fps
 under load, 39.6 ms p50 / 56.9 ms p95. Cutting the USB port: service stopped
 and monitor removed within 40 ms. Restoring it: display back, layout applied,
 2.7 s later.
 
-## Pointer overlay invisible (fixed same day)
+## Why the Android pointer overlay disappeared
 
 Reported as "the cursor flickers, invisible most of the time". Two causes:
 
@@ -117,7 +133,7 @@ Reported as "the cursor flickers, invisible most of the time". Two causes:
   sends it to a new client first. Verified: reconnect with the pointer at
   rest, no image sent live, pointer drawn.
 
-## Touch and pen (added same day)
+## Touch and pen
 
 The tablet forwards raw `MotionEvent`s; `host/inputdev.py` replays them as two
 uinput devices (a multitouch touchscreen and a pen with pressure and tilt).
@@ -152,7 +168,7 @@ Open: reinstalling the APK kills the app and the daemon does not relaunch it
 comes from the `uaccess` udev rule written by `install.sh` (installed, and
 checked with the service restarted and no other grant in place).
 
-## Not done / open
+## Known limits and open questions
 
 * Stale pointer mitigation (item 4): six enter/rest-at-edge/leave cycles on
   the tablet with it active left nothing behind, where the same pattern
@@ -170,3 +186,14 @@ checked with the service restarted and no other grant in place).
   it. Cause unknown. The udev rule tells ModemManager to leave the tablet
   alone, which is a guess at one contributor, not a confirmed fix.
 * Tablet decode time (see table).
+
+## How AI was used and how its output was verified
+
+Claude Code assisted with the original EVDI bring-up and is credited in the
+commit history for later changes, including the Mutter migration and touch
+and pen support. The development record includes unit checks, end-to-end
+tests on the tablet with frame and latency measurements, and screenshots
+that checked the pointer in the actual composed image. Earlier receiver
+tests also included user confirmation of the displayed colours. The results
+above distinguish observed behaviour from hypotheses and hardware interactions
+that still need a hands-on test.

@@ -25,7 +25,7 @@ resting on the glass is ignored while the pen is near.
 | `install.sh` | Builds everything, installs the udev rule and systemd user service |
 | `bench/` | Load generator, fake client, capture probes used for the numbers below |
 | `tests/test_host.py` | Host tests (no tablet, no compositor needed) |
-| `notes_2026-11-11.md` | Why it is built this way: measurements and mutter quirks |
+| [Architecture](docs/architecture.md) | Design tradeoffs, measurements, and what was verified |
 
 ## Requirements
 
