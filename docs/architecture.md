@@ -49,12 +49,23 @@ memory, pyevdi copied it out of the kernel, Python wrote 16 MB into a pipe,
 ffmpeg read it and uploaded it to the GPU again. `write` alone was
 12–14 ms/frame, and the back-pressure reached the compositor (45 fps).
 
+Earlier EVDI prototypes moved colour conversion off the CPU in two steps:
+bypassing NumPy's BGR-to-NV12 conversion removed 105–115 ms per frame,
+then moving FFmpeg's conversion to VAAPI cut host CPU usage from about
+43% to 33% during video playback. Neither change removed the frame copies.
+
 ## What replaced it
 
 `org.gnome.Mutter.ScreenCast.RecordVirtual` creates a monitor whose frames are
 dmabufs. `tdcap` imports each one into VAAPI, converts and encodes on the GPU.
 ScreenCast is a private API: changing GNOME versions can change its behaviour
 or break compatibility.
+
+Each video record carries a complete encoded access unit for MediaCodec.
+An early receiver fed arbitrary TCP chunks to the decoder. Chunks could
+split a NAL unit, causing visible corruption that persisted until the next
+keyframe despite healthy bitrate and decode-rate counters. The current
+length-prefixed records preserve access-unit boundaries across TCP reads.
 
 Mutter's cursor metadata mode can deliver a cursor-only buffer even when
 the desktop has not repainted. The daemon forwards position and sprite as
