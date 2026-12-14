@@ -35,6 +35,8 @@ ACK_LATENCY = "capture_to_decoder_release_ack_ms"
 MOTION_WINDOW = "hwcheck: motion window "
 CONNECTION = "hwcheck: accepted connection "
 DECODER_ACK = "hwcheck: first decoder ACK on connection "
+CONNECTION_EVENT = rf"{CONNECTION}(?P<accepted>\d+)\b|{DECODER_ACK}(?P<ack>\d+)\b"
+CONNECT_TIMEOUT_S = 25
 ENCODER_LOG = re.compile(r"tdcap: using (VAAPI|x264) encoder")
 MOTION_DURATION_S = 20
 MIN_MOTION_WINDOWS = 2
@@ -168,12 +170,20 @@ def parse_stats(text: str, peer_type="tablet", *, log_path=None, backend="unknow
 
 
 def parse_daemon_stats(log, peer_type, log_path):
-    backend, backends, samples = "unknown", set(), []
+    backend, backends, samples = None, set(), []
+    switched = False
     for line in log.splitlines():
         if match := ENCODER_LOG.search(line):
-            backend = match[1].lower()
+            observed = match[1].lower()
+            if backend is not None and backend != observed:
+                switched = True
+            backend = observed
             backends.add(backend)
-        samples.extend(parse_stats(line, peer_type, log_path=log_path, backend=backend))
+        window = parse_stats(line, peer_type, log_path=log_path,
+                             backend="mixed" if switched else backend or "unknown")
+        if window:
+            samples.extend(window)
+            switched = False
     return samples, backends
 
 
@@ -666,11 +676,16 @@ def wait_stream(ctx, log, offset=0):
 
 
 def wait_connected_stream(ctx, log, offset=0, previous=None):
-    different = rf"(?!{previous}\b)" if previous is not None else ""
-    connection = ctx.wait(log, rf"{CONNECTION}{different}(\d+)\b", offset, timeout=25)
-    peer = connection[1]
-    ctx.wait(log, rf"{DECODER_ACK}{peer}\b", offset + connection.end(), timeout=25)
-    return peer
+    deadline = time.monotonic() + CONNECT_TIMEOUT_S
+    peer = None
+    while (remaining := deadline - time.monotonic()) > 0:
+        event = ctx.wait(log, CONNECTION_EVENT, offset, timeout=remaining)
+        offset += event.end()
+        if accepted := event["accepted"]:
+            peer = accepted if accepted != previous else None
+        elif peer is not None and event["ack"] == peer:
+            return peer
+    raise OSError(f"No accepted connection with its first decoder ACK in {log.name} within {CONNECT_TIMEOUT_S}s")
 
 
 def stop_app(ctx, label):

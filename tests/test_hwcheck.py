@@ -92,6 +92,15 @@ class StatsTest(unittest.TestCase):
                      STAT.replace("60.0", "-60.0"), STAT.replace("39.6", "39..6")):
             self.assertEqual(hw.parse_stats(text), [], text)
 
+    def test_backend_switch_marks_only_the_next_reported_window_mixed(self):
+        vaapi = "tdcap: using VAAPI encoder (h264_vaapi)"
+        x264 = "tdcap: using x264 encoder (H.264)"
+        log = "\n".join((vaapi, STAT, x264, STAT, STAT, x264, STAT, vaapi, x264, STAT, STAT))
+        samples, observed = hw.parse_daemon_stats(log, "tablet", "trial/daemon.log")
+        self.assertEqual([sample.backend for sample in samples],
+                         ["vaapi", "mixed", "x264", "x264", "mixed", "x264"])
+        self.assertEqual(observed, {"vaapi", "x264"})
+
     def test_motion_only_compares_full_windows_from_during_the_load(self):
         windows = [self.window(100, 105), self.window(105, 110),
                    self.window(110, 115, frames=False), self.window(115, 120)]
@@ -495,6 +504,24 @@ class HardwareHelpersTest(unittest.TestCase):
                             hw.restart_stream(ctx, log, "reconnect", "1")
                     else:
                         self.assertEqual(hw.restart_stream(ctx, log, "reconnect", "1"), "2")
+
+    def test_reconnect_accepts_a_later_attempt_within_one_deadline(self):
+        log = Path("daemon.log")
+        previous = f"{hw.CONNECTION}1\n{hw.DECODER_ACK}1\n"
+        after_restart = (f"{hw.CONNECTION}2\n{STAT}\n{hw.DECODER_ACK}1\n"
+                         f"{hw.CONNECTION}3\n{hw.DECODER_ACK}2\n{hw.DECODER_ACK}3\n")
+        ctx = Mock(spec=hw.CheckSession)
+
+        def wait(_log, pattern, offset, timeout):
+            if match := re.search(pattern, (previous + after_restart)[offset:]):
+                return match
+            raise OSError("No matching event before the deadline")
+
+        ctx.wait.side_effect = wait
+        with patch.object(hw.time, "monotonic", side_effect=[100, 100, 101, 102, 103, 104]):
+            self.assertEqual(hw.wait_connected_stream(ctx, log, len(previous), previous="1"), "3")
+        self.assertEqual([request.kwargs["timeout"] for request in ctx.wait.call_args_list],
+                         [25, 24, 23, 22, 21])
 
     def test_connection_trace_ignores_ack_from_a_replaced_socket(self):
         class Daemon:
