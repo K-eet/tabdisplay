@@ -5,6 +5,7 @@ import ast
 import fcntl
 import itertools
 import json
+import math
 import os
 import platform
 import re
@@ -59,11 +60,44 @@ STATS = re.compile((
 
 
 def require_report_fields(data, **fields):
-    if not isinstance(data, dict):
-        raise TypeError("expected a report object")
-    for key, expected in fields.items():
-        if not isinstance(data[key], expected):
-            raise TypeError(f"invalid report field: {key}")
+    validate_report_value(data, fields)
+
+
+def validate_report_value(value, schema):
+    if isinstance(schema, dict):
+        if not isinstance(value, dict) or value.keys() != schema.keys():
+            raise ValueError("invalid report object fields")
+        for key, expected in schema.items():
+            validate_report_value(value[key], expected)
+    elif isinstance(schema, list):
+        if not isinstance(value, list):
+            raise TypeError("expected a report list")
+        for item in value:
+            validate_report_value(item, schema[0])
+    elif isinstance(schema, type):
+        if type(value) is not schema:
+            raise TypeError("invalid report field type")
+    else:
+        schema(value)
+
+
+def optional(schema):
+    return lambda value: validate_report_value(value, schema) if value is not None else None
+
+
+def one_of(*values):
+    def validate(value):
+        if value not in values:
+            raise ValueError("unexpected report field value")
+    return validate
+
+
+def numeric(value):
+    if type(value) not in (int, float) or (type(value) is float and not math.isfinite(value)):
+        raise ValueError("expected a finite report number")
+
+
+LATENCY_SCHEMA = dict(p50=numeric, p95=numeric, max=numeric)
 
 
 @dataclass(frozen=True)
@@ -95,13 +129,14 @@ class StatsSample:
 
     @classmethod
     def from_dict(cls, data):
-        number = (int, float)
-        require_report_fields(data, fps=number, mbit_s=number, encode_ms=number, relay_ms=number,
-                              tablet_ms=number, link_rtt_ms=number, source=str, peer_type=str,
-                              log_path=(str, type(None)), backend=str)
+        peer = data["peer_type"]
+        latency_key = ACK_LATENCY if peer == "tablet" else "synthetic_ack_ms"
+        require_report_fields(data, fps=numeric, mbit_s=numeric, encode_ms=numeric, relay_ms=numeric,
+                              tablet_ms=numeric, link_rtt_ms=numeric, source=str,
+                              peer_type=one_of("tablet", "fakeclient"), log_path=optional(str), backend=str,
+                              **{latency_key: LATENCY_SCHEMA})
         data = data.copy()
-        latency = data.pop(ACK_LATENCY if data["peer_type"] == "tablet" else "synthetic_ack_ms")
-        require_report_fields(latency, p50=number, p95=number, max=number)
+        latency = data.pop(latency_key)
         return cls(**data, **{key + "_ms": value for key, value in latency.items()})
 
 
@@ -128,6 +163,66 @@ class CheckOutcome:
         return data
 
 
+def validate_gpu(value):
+    require_report_fields(value, render_nodes=dict, pci=[str])
+    for node in value["render_nodes"].values():
+        fields = {"device_path": str}
+        if isinstance(node, dict):
+            fields.update({key: str for key in ("vendor", "device") if key in node})
+        validate_report_value(node, fields)
+
+
+def stats_for(peer):
+    def validate(data):
+        if StatsSample.from_dict(data).peer_type != peer:
+            raise ValueError("unexpected report stats peer")
+    return validate
+
+
+def validate_measurements(value):
+    validate_report_value(value, dict)
+    if value.keys() - {"vaapi", "x264"}:
+        raise ValueError("unknown report benchmark backend")
+    fields = {
+        "workload": dict(start=numeric, end=numeric),
+        "complete_windows": int,
+        "windows": [dict(start=numeric, end=numeric, ack_count=int,
+                         cpu_seconds=dict, stats=optional(stats_for("tablet")))],
+        "fps": numeric,
+        ACK_LATENCY: LATENCY_SCHEMA,
+        "all_windows_acknowledged": bool,
+        "min_window_acks_per_second": numeric,
+        "acks_per_second": numeric,
+        "cpu_percent_of_one_core": dict,
+        "error": str,
+    }
+    for trial in value.values():
+        validate_report_value(trial, {key: fields[key] for key in trial})
+        cpu_samples = [window["cpu_seconds"] for window in trial.get("windows", ())]
+        if "cpu_percent_of_one_core" in trial:
+            cpu_samples.append(trial["cpu_percent_of_one_core"])
+        for sample in cpu_samples:
+            validate_report_value(sample, {key: numeric for key in ("tdcap", "tabdisplayd") if key in sample})
+
+
+TABLET_SCHEMA = optional(dict(serial=str, model=optional(str), release=optional(str), api=optional(str)))
+FACTS_SCHEMA = dict(
+    hostname=str, os=str, kernel=str, cpu=str, gpu=validate_gpu, encoder_backend=[str],
+    gnome_shell=optional(str), session_type=optional(str), git_branch=optional(str),
+    git_commit=optional(str), git_dirty=optional(bool), tablet=TABLET_SCHEMA,
+    preflight=[dict(name=str, status=one_of("PASS", "WARN", "FAIL"), detail=str, hint=str)],
+    preflight_summary={"PASS": int, "WARN": int, "FAIL": int},
+)
+ATTEMPT_SCHEMA = dict(
+    status=one_of("pass", "fail", "skip"), detail=str, note=str, artifacts=[str], screenshots=[str],
+    tablet_stats=[stats_for("tablet")], synthetic_stats=[stats_for("fakeclient")],
+    measurements=validate_measurements,
+    identity=dict(host=str, gpu=validate_gpu, commit=optional(str), tablet_serial=optional(str), backend=[str]),
+    tablet=TABLET_SCHEMA,
+)
+OUTCOME_SCHEMA = dict(number=int, id=str, attempts=[ATTEMPT_SCHEMA], **ATTEMPT_SCHEMA)
+
+
 @dataclass
 class RunReport:
     machine_facts: dict
@@ -139,19 +234,10 @@ class RunReport:
     def load(cls, path):
         try:
             data = json.loads(path.read_text())
-            require_report_fields(data, machine_facts=dict, artifacts_dir=str, outcomes=list,
-                                  service_restore_errors=list)
-            facts = data["machine_facts"]
-            nullable = type(None)
-            require_report_fields(facts, hostname=str, gpu=dict, tablet=(dict, nullable),
-                                  git_commit=(str, nullable), git_dirty=(bool, nullable), encoder_backend=list)
-            if facts["tablet"] is not None:
-                require_report_fields(facts["tablet"], serial=str)
+            require_report_fields(data, machine_facts=FACTS_SCHEMA, artifacts_dir=str,
+                                  outcomes=[OUTCOME_SCHEMA], service_restore_errors=[str])
             outcomes = []
             for item in data["outcomes"]:
-                require_report_fields(item, number=int, id=str, status=str, detail=str, note=str,
-                                      artifacts=list, screenshots=list, tablet_stats=list, synthetic_stats=list,
-                                      measurements=dict, identity=dict, attempts=list, tablet=(dict, nullable))
                 for group in ("tablet_stats", "synthetic_stats"):
                     item[group] = [StatsSample.from_dict(sample) for sample in item[group]]
                 outcomes.append(CheckOutcome(**item))

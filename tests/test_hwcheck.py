@@ -219,14 +219,25 @@ class StatsTest(unittest.TestCase):
 
 
 class ReportTest(unittest.TestCase):
+    def sample_report(self, root):
+        facts = hw.machine_facts(FakeRunner(), "tablet")
+        facts["gpu"]["render_nodes"]["/dev/dri/renderD128"] = {"device_path": "/sys/device"}
+        sample, = hw.parse_stats(STAT)
+        report = hw.RunReport(facts, str(root))
+        report.record(hw.CheckOutcome(
+            17, "motion-benchmark", "pass", tablet_stats=[sample], screenshots=["resize.png"],
+            measurements={"vaapi": {"fps": 60.0, "windows": [
+                {"start": 1.0, "end": 6.0, "ack_count": 300, "cpu_seconds": {"tdcap": 1.0},
+                 "stats": sample.to_dict()}]}},
+            identity={**hw.hardware_identity(facts), "commit": facts["git_commit"], "backend": ["vaapi"]},
+            tablet=facts["tablet"],
+        ))
+        return report
+
     def test_report_round_trip_and_atomic_overwrite(self):
         with TemporaryDirectory() as root:
             path = Path(root) / "results.json"
-            sample, = hw.parse_stats(STAT)
-            report = hw.RunReport(hw.machine_facts(FakeRunner(), "tablet"), "./artifacts", [
-                hw.CheckOutcome(17, "motion-benchmark", "pass", tablet_stats=[sample],
-                                screenshots=["resize.png"], measurements={"fps": 60.0})
-            ])
+            report = self.sample_report("./artifacts")
             report.save(path)
             self.assertEqual(hw.RunReport.load(path), report)
             self.assertEqual(json.loads(path.read_text())["outcomes"][0]["tablet_stats"][0][hw.ACK_LATENCY]["p50"], 39.6)
@@ -370,10 +381,7 @@ class ReportTest(unittest.TestCase):
     def test_resume_reports_incompatible_saved_stats_schema(self):
         with TemporaryDirectory() as root:
             path = Path(root) / "report.json"
-            sample, = hw.parse_stats(STAT)
-            hw.RunReport(hw.machine_facts(FakeRunner(), "tablet"), root, [
-                hw.CheckOutcome(17, "motion-benchmark", "pass", tablet_stats=[sample])
-            ]).save(path)
+            self.sample_report(root).save(path)
             current = path.read_bytes()
             for legacy_key in ("capture_to_decoder_release_ack_ms", None):
                 with self.subTest(legacy_key=legacy_key):
@@ -393,10 +401,7 @@ class ReportTest(unittest.TestCase):
     def test_resume_rejects_other_missing_or_malformed_report_fields(self):
         with TemporaryDirectory() as root:
             path = Path(root) / "report.json"
-            sample, = hw.parse_stats(STAT)
-            hw.RunReport(hw.machine_facts(FakeRunner(), "tablet"), root, [
-                hw.CheckOutcome(17, "motion-benchmark", "pass", tablet_stats=[sample])
-            ]).save(path)
+            self.sample_report(root).save(path)
             baseline = path.read_text()
             for bad_field in ("service_restore_errors", "artifacts_dir", "machine_facts", "outcomes", "latency"):
                 with self.subTest(bad_field=bad_field):
@@ -416,6 +421,56 @@ class ReportTest(unittest.TestCase):
                     self.assertEqual(hw.main(["--resume", str(path)], runner, say=printed.append), 1)
                     self.assertIn("Incompatible report schema; start a new report.", printed[-1])
                     self.assertEqual(runner.commands, [])
+
+    def test_resume_rejects_malformed_nested_data_before_running_anything(self):
+        outcome = ("outcomes", 0)
+        attempt = (*outcome, "attempts", 0)
+        facts = ("machine_facts",)
+        window = (*attempt, "measurements", "vaapi", "windows", 0)
+        spec = hw.CheckSpec(17, "motion-benchmark", "test", "benchmark", Mock(return_value="passed"))
+        pending = hw.CheckSpec(18, "shm-x264", "test", "pending", Mock(return_value="passed"))
+        with TemporaryDirectory() as root, patch.object(hw, "CHECKS", (spec, pending)):
+            path = Path(root) / "report.json"
+            self.sample_report(root).save(path)
+            baseline = path.read_bytes()
+            for keys, invalid in (
+                (("service_restore_errors",), [{}]),
+                ((*facts, "encoder_backend"), [{}]),
+                ((*facts, "tablet", "model"), []),
+                ((*facts, "gpu", "render_nodes", "/dev/dri/renderD128", "device_path"), []),
+                ((*facts, "preflight"), ["invalid"]),
+                ((*facts, "preflight_summary", "PASS"), False),
+                ((*outcome, "status"), "passed"),
+                ((*outcome, "screenshots"), [43]),
+                ((*outcome, "identity", "backend"), [{}]),
+                ((*outcome, "attempts"), ["bad"]),
+                ((*attempt, "artifacts"), [None]),
+                ((*attempt, "tablet_stats", 0, "log_path"), {}),
+                ((*attempt, "tablet_stats", 0, "peer_type"), "fakeclient"),
+                ((*attempt, "tablet_stats", 0, hw.ACK_LATENCY, "p95"), True),
+                ((*attempt, "tablet_stats", 0), "legacy"),
+                ((*window, "stats"), "legacy"),
+                ((*window, "cpu_seconds", "tdcap"), "unknown"),
+            ):
+                with self.subTest(keys=keys):
+                    data = json.loads(baseline)
+                    target = data
+                    for key in keys[:-1]:
+                        target = target[key]
+                    if invalid == "legacy":
+                        sample = target[keys[-1]]
+                        sample["capture_to_decoder_release_ack_ms"] = sample.pop(hw.ACK_LATENCY)
+                    else:
+                        target[keys[-1]] = invalid
+                    original = json.dumps(data).encode()
+                    path.write_bytes(original)
+                    runner, printed = FakeRunner(), []
+                    self.assertEqual(hw.main(["--resume", str(path)], runner, say=printed.append), 1)
+                    self.assertIn("Incompatible report schema; start a new report.", printed[-1])
+                    self.assertEqual(path.read_bytes(), original)
+                    self.assertEqual(runner.commands, [])
+            spec.run.assert_not_called()
+            pending.run.assert_not_called()
 
     def test_host_only_warns_before_stopping_user_service(self):
         service = ("systemctl", "--user")

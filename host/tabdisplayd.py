@@ -308,6 +308,8 @@ class Capture:
         self.size = (width, height)
         self.codec = codec
         self.backend = "unknown"
+        self.ready = False
+        self.first_keyframe_deadline = None
         self.layout = layout
         self.on_record = on_record
         self.on_exit = on_exit
@@ -379,7 +381,6 @@ class Capture:
         except Exception:
             self.proc.stdout.close()
             raise
-        self.layout.wait_and_apply()
 
     def _pump(self):
         out = self.proc.stdout
@@ -588,6 +589,7 @@ class Daemon:
         self.record_limit = record_limit
         self.bus = Gio.bus_get_sync(Gio.BusType.SESSION)
         self.layout = Layout(self.bus, args.layout_file, args.scale)
+        self.layout_lock = threading.Lock()
         self.lock = threading.RLock()
         self.capture = None
         self.client = None
@@ -617,10 +619,12 @@ class Daemon:
                              daemon=True).start()
 
     def _remember_layout(self, capture):
-        with self.lock:
+        with self.layout_lock:
             if self.capture is capture:
                 self.layout.remember()
-                self._open_input_if_ready(capture)
+                with self.lock:
+                    if self.capture is capture:
+                        self._open_input_if_ready(capture)
 
     def _open_input_if_ready(self, capture):
         spec = self.layout.virtual_spec
@@ -638,6 +642,10 @@ class Daemon:
             if kind == b"E":
                 if body in (b"vaapi", b"x264"):
                     source.backend = body.decode("ascii")
+                    if source.first_keyframe_deadline is None and not source.ready:
+                        source.first_keyframe_deadline = time.monotonic() + self.FIRST_KEYFRAME_TIMEOUT_S
+                        if self.client is not None:
+                            self._arm_keyframe_deadline(source, self.client)
                 return
             client = self.client
             if self.record_limit is not None and len(body) > self.record_limit:
@@ -738,6 +746,7 @@ class Daemon:
                 if syncing:
                     with self.ack_cond:
                         if self.capture is keyframe_source and self.client is client:
+                            keyframe_source.ready = True
                             self.client_synced = True
                             self.keyframe_sending = False
                             self._cancel_keyframe_deadline()
@@ -820,6 +829,31 @@ class Daemon:
                  width, height, dpi, codec, self.args.codec, codecs)
         if self.args.size:
             width, height = self.args.size
+        try:
+            with self.lock:
+                capture = self.capture
+                reuse = capture is not None and capture.size == (width, height) and capture.codec == codec
+                if reuse:
+                    self._attach_client(conn, width, height, dpi, codec)
+            if not reuse:
+                with self.layout_lock:
+                    capture = self._attach_client(conn, width, height, dpi, codec)
+                    if capture is not None:
+                        self.layout.wait_and_apply()
+                        with self.lock:
+                            if self.capture is capture and not self.args.no_input:
+                                self._open_input_if_ready(capture)
+        except Exception as exc:
+            log.error("could not start the display: %s", exc)
+            with self.lock:
+                if self.client is conn:
+                    self.teardown("startup failed")
+            conn.close()
+            return
+
+        self._read_client(conn)
+
+    def _attach_client(self, conn, width, height, dpi, codec):
         with self.lock:
             if self.linger is not None:
                 self.linger.cancel()
@@ -854,22 +888,20 @@ class Daemon:
                                       self.on_capture_exit, codec=codec)
                     with self.ack_cond:
                         self.capture = capture
-                        self._arm_keyframe_deadline(capture, conn, self.FIRST_KEYFRAME_TIMEOUT_S)
                     capture.start()
                     if not self.args.no_input:
                         self.pending_input_dpi = dpi
-                        self._open_input_if_ready(capture)
+                    return capture
                 else:
                     with self.ack_cond:
                         if not self.client_synced:
-                            self._arm_keyframe_deadline(self.capture, conn, Capture.IDR_TIMEOUT_S)
+                            self._arm_keyframe_deadline(self.capture, conn)
                     self.capture.command("idr")
-            except Exception as exc:
-                log.error("could not start the display: %s", exc)
+            except Exception:
                 self.teardown("startup failed")
-                conn.close()
-                return
+                raise
 
+    def _read_client(self, conn):
         try:
             while True:
                 kind, payload = read_msg(conn)
@@ -949,20 +981,29 @@ class Daemon:
             self.keyframe_timer.cancel()
             self.keyframe_timer = None
 
-    def _arm_keyframe_deadline(self, capture, client, timeout):
+    def _arm_keyframe_deadline(self, capture, client):
+        if capture.ready:
+            timeout = Capture.IDR_TIMEOUT_S
+        elif capture.first_keyframe_deadline is not None:
+            timeout = max(0.0, capture.first_keyframe_deadline - time.monotonic())
+        else:
+            return  # The capture pump enforces the handshake deadline.
         self.keyframe_timer = threading.Timer(timeout, self._keyframe_expired, args=(capture, client))
         self.keyframe_timer.daemon = True
         self.keyframe_timer.start()
 
-    def _keyframe_expired(self, capture, client, *, why="tdcap did not deliver a keyframe in time"):
+    def _keyframe_expired(self, capture, client, *, why=None):
+        if why is None:
+            phase = "reconnect-keyframe" if capture.ready else "first-keyframe"
+            why = f"{phase} timeout: tdcap did not deliver a keyframe in time"
         self.teardown(why, unsynced=(capture, client))
 
     def teardown(self, why, *, unsynced=None):
         with self.lock:
             with self.ack_cond:
                 if unsynced is not None:
-                    # Once writing starts, SO_SNDTIMEO bounds a stalled send.
-                    # Only the writer knows if the entire keyframe made it out.
+                    # Defer to an in-progress write: SO_SNDTIMEO catches stalls,
+                    # but does not bound a send that keeps making progress.
                     capture, client = unsynced
                     if (self.capture is not capture or self.client is not client
                             or self.client_synced or self.keyframe_sending):

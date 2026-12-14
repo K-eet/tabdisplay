@@ -9,7 +9,7 @@ import subprocess
 import sys
 import threading
 import unittest
-from contextlib import contextmanager, redirect_stderr
+from contextlib import contextmanager, nullcontext, redirect_stderr
 from io import StringIO
 from tempfile import TemporaryDirectory, TemporaryFile
 from types import SimpleNamespace
@@ -222,7 +222,7 @@ class DaemonTest(unittest.TestCase):
         return stream
 
     @contextmanager
-    def capture_handshake(self, args, *procs):
+    def capture_handshake(self, args, *procs, real_workers=False):
         bus = Mock()
 
         def subscribe(_sender, _iface, signal, _path, _arg, _flags, callback):
@@ -249,7 +249,8 @@ class DaemonTest(unittest.TestCase):
                           side_effect=lambda _path, _iface, method, *_: replies.get(method)), \
                 patch.object(td.subprocess, "Popen", side_effect=procs) as popen, \
                 patch.object(td.os, "set_blocking"), \
-                patch.object(td.threading, "Thread"), patch.object(td.threading, "Timer"):
+                (nullcontext() if real_workers else patch.object(td.threading, "Thread")), \
+                (nullcontext() if real_workers else patch.object(td.threading, "Timer")):
             yield daemon, connect, popen
 
     def test_codec_change_restarts_capture_and_same_codec_reuses_it(self):
@@ -470,6 +471,7 @@ class DaemonTest(unittest.TestCase):
             connect(3, 0)
             timer.reset_mock()
             capture = daemon.capture
+            capture.ready = True
             with daemon.ack_cond:
                 self.assertIsNone(daemon.client)
             client = Mock()
@@ -604,6 +606,45 @@ class DaemonTest(unittest.TestCase):
             self.assertEqual(conn.fileno(), -1)
             source.stop.assert_called_once_with(kill=True)
 
+    def test_keyframe_deadline_follows_capture_phase_across_replacements(self):
+        args = td.build_parser().parse_args(["--no-input"])
+        with self.capture_handshake(args, Mock()) as (daemon, _, _), \
+                patch.object(td.threading, "Timer") as timer, \
+                patch.object(td.time, "monotonic") as clock:
+            first, negotiating, starting, reconnect = [Mock() for _ in range(4)]
+            clock.return_value = 100
+            capture = daemon._attach_client(first, 2560, 1600, 244, "h264")
+            self.assertIsNone(daemon.keyframe_timer)
+            self.assertIsNone(capture.first_keyframe_deadline)
+            daemon._attach_client(negotiating, 2560, 1600, 244, "h264")
+            self.assertIsNone(daemon.keyframe_timer)
+
+            clock.return_value = 110
+            daemon.on_record(capture, b"E", b"x264")
+            self.assertEqual(capture.first_keyframe_deadline, 125)
+            timer.assert_called_with(15, daemon._keyframe_expired, args=(capture, negotiating))
+
+            clock.return_value = 113
+            daemon._attach_client(starting, 2560, 1600, 244, "h264")
+            timer.assert_called_with(12, daemon._keyframe_expired, args=(capture, starting))
+            daemon._keyframe_expired(capture, negotiating)
+            self.assertIs(daemon.client, starting)
+
+            clock.return_value = 117   # Beyond a normal reconnect deadline.
+            body = struct.pack("<QIB", 0, 0, 1)
+            video = td.pack_msg("V", body)
+            daemon.on_record(capture, video[:5], body)
+            starting.sendall.assert_called_with(video)
+            self.assertTrue(capture.ready)
+            self.assertIsNone(daemon.keyframe_timer)
+
+            daemon._attach_client(reconnect, 2560, 1600, 244, "h264")
+            timer.assert_called_with(2, daemon._keyframe_expired, args=(capture, reconnect))
+            with self.assertLogs("tabdisplay", "ERROR") as logs:
+                daemon._keyframe_expired(capture, reconnect)
+            self.assertIn("reconnect-keyframe timeout", logs.output[0])
+            self.assertIsNone(daemon.capture)
+
     def test_first_keyframe_deadline_survives_successful_encoder_handshake(self):
         preamble = td.pack_msg("E", b"2:x264")
         args = td.build_parser().parse_args(["--no-input"])
@@ -612,31 +653,46 @@ class DaemonTest(unittest.TestCase):
              preamble.hex()], stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0
         ) as helper:
             try:
-                with self.capture_handshake(args, helper) as (daemon, _, _), \
-                        patch.object(td.threading, "Timer") as timer, \
-                        patch.object(td.Daemon, "FIRST_KEYFRAME_TIMEOUT_S", 0.25):
-                    client = Mock()
-                    cleaned = False
+                with self.capture_handshake(args, helper, real_workers=True) as (daemon, _, _), \
+                        patch.object(td.Daemon, "FIRST_KEYFRAME_TIMEOUT_S", 0.5), \
+                        socket.socket() as listener:
+                    listener.bind(("127.0.0.1", 0))
+                    listener.listen()
+                    layout_started, release_layout = threading.Event(), threading.Event()
 
-                    def read(conn):
-                        nonlocal cleaned
-                        if conn.settimeout.call_count == 1:
-                            return "H", hello()
-                        self.assertEqual(capturepipe.read_capture_backend(helper.stdout), b"x264")
-                        self.assertFalse(daemon.client_synced)
-                        timer.assert_called_once_with(0.25, daemon._keyframe_expired, args=(daemon.capture, conn))
-                        callback = timer.call_args
-                        callback.args[1](*callback.kwargs["args"])
-                        self.assertIsNone(daemon.capture)
-                        self.assertIsNone(daemon.client)
-                        cleaned = True
-                        raise ConnectionError
+                    def wait_for_layout():
+                        layout_started.set()
+                        release_layout.wait(5)
 
-                    with patch.object(td, "read_msg", side_effect=read), self.assertLogs("tabdisplay", "ERROR"):
-                        daemon.handle_client(client)
-                    self.assertTrue(cleaned)
-                    client.close.assert_called()
-                self.assertEqual(helper.returncode, -signal.SIGKILL)
+                    daemon.layout.wait_and_apply.side_effect = wait_for_layout
+                    with socket.create_connection(listener.getsockname(), timeout=2) as peer, \
+                            socket.create_connection(listener.getsockname(), timeout=2) as replacement:
+                        conn, _ = listener.accept()
+                        second, _ = listener.accept()
+                        with conn, second, self.assertLogs("tabdisplay", "ERROR") as logs:
+                            worker = threading.Thread(target=daemon.handle_client, args=(conn,), daemon=True)
+                            reconnect = threading.Thread(target=daemon.handle_client, args=(second,), daemon=True)
+                            worker.start()
+                            try:
+                                peer.sendall(td.pack_msg("H", hello()))
+                                self.assertEqual(td.read_msg(peer)[0], "C")
+                                self.assertTrue(layout_started.wait(2))
+                                replacement.sendall(td.pack_msg("H", hello()))
+                                reconnect.start()
+                                self.assertEqual(td.read_msg(replacement)[0], "C")
+                                self.assertEqual(peer.recv(1), b"")
+                                self.assertEqual(replacement.recv(1), b"")
+                                self.assertEqual(helper.wait(timeout=2), -signal.SIGKILL)
+                                self.assertIsNone(daemon.capture)
+                                self.assertIsNone(daemon.client)
+                            finally:
+                                release_layout.set()
+                                worker.join(3)
+                                if reconnect.ident is not None:
+                                    reconnect.join(3)
+                        self.assertFalse(worker.is_alive())
+                        self.assertFalse(reconnect.is_alive())
+                    self.assertIn("first-keyframe timeout", "\n".join(logs.output))
             finally:
                 if helper.returncode is None:
                     helper.kill()
@@ -797,8 +853,7 @@ class DaemonTest(unittest.TestCase):
                 signal_callback = bus.signal_subscribe.call_args.args[-1]
                 open_args = (2560, 1600, 244, list(spec[1:]))
 
-                with patch.object(td.Capture, "start", autospec=True,
-                                  side_effect=lambda cap: cap.layout.wait_and_apply()), \
+                with patch.object(td.Capture, "start"), \
                         patch.object(td.time, "monotonic", side_effect=[0, 0, 6]), \
                         patch.object(td.time, "sleep"), patch.object(td.threading, "Timer"), \
                         patch.object(td, "read_msg", side_effect=[("H", hello()), ConnectionError]), \
@@ -863,6 +918,7 @@ class DaemonTest(unittest.TestCase):
         daemon = td.Daemon.__new__(td.Daemon)
         daemon.args = SimpleNamespace(size=None, codec="h264", encoder="auto")
         daemon.lock = threading.RLock()
+        daemon.layout_lock = threading.Lock()
         daemon.ack_cond = threading.Condition()
         daemon.client = daemon.linger = daemon.capture = daemon.pointer = None
         daemon.sprite = bytes(4 << 20)
@@ -1019,7 +1075,7 @@ class StatsTest(unittest.TestCase):
         daemon.keyframe_timer = None
 
         def capture(backend):
-            daemon.capture = SimpleNamespace(backend="unknown")
+            daemon.capture = SimpleNamespace(backend="unknown", ready=True, first_keyframe_deadline=None)
             daemon.on_record(daemon.capture, b"E", backend)
             return daemon.capture
 
