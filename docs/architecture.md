@@ -36,21 +36,22 @@ screenshot: the cursor bug below showed why logs alone are not enough.
 | PipeWire arrival → host receipt of decoder-release ACK, p50 | not instrumented; cursor lag estimated at 100–150 ms | 36–41 ms |
 | same, p95 | — | 50–57 ms |
 
-The clock starts when `tdcap` dequeues the PipeWire buffer, not when Mutter
-captures the frame. It stops when the host receives the ACK after Android
-schedules the decoder output buffer for display. The metric includes the ACK
-return trip (~2–3 ms), not the panel's vsync wait or scan-out. The overwrite
-counter tracks only the encoder's pending slot, not drops elsewhere.
+The clock starts when `tdcap` timestamps the newest valid frame after
+draining the available PipeWire buffers, before pacing or conversion. It
+stops when the host receives the ACK after Android schedules the decoder
+output buffer for display. The metric includes the ACK return trip (~2–3 ms),
+not the panel's vsync wait or scan-out. The overwrite counter tracks only
+the encoder's pending slot, not drops elsewhere.
 
 Stage timings use different summary statistics; they do not add up to the
 end-to-end median.
 
 | Stage | ms | Notes |
 |---|---|---|
-| GPU colour conversion + encode | 11–12 | at the hardware's limit; 4.3 ms at 1280×800. The "quality" preset costs 29 ms. |
+| Host frame timestamp → encoded packet ready | 11–12 | includes pacing and pending-slot wait as well as conversion and encoding; 4.3 ms at 1280×800, 29 ms with the "quality" preset |
 | Daemon relay | 0.1 | |
 | adb link, each way | 1–3 | round trip 2.5 ms idle, ~6 ms under load |
-| Tablet receive-to-output release | 15–16 | timed from just before queuing decoder input to the output-release callback, not isolated decoder execution |
+| Decoder input queue → output callback | 15–16 | timed from just before queuing input to callback entry, before releasing the output buffer |
 
 The tablet stage had a floor of about 10 ms across the settings tried
 (H.264 vs HEVC, `…decoder.low_latency`, `KEY_LOW_LATENCY`,
@@ -129,8 +130,9 @@ All found by measurement and then confirmed in mutter 46.2's source.
    known, `host/scrub.py` maps a transparent click-through X11 window over
    the monitor for 60 ms to trigger a repaint. Embedded cursor mode does not
    provide this trigger. **Not yet proven against a live reproduction**:
-   map and unmap produced a full repaint, but one earlier run showed an edge
-   sliver that survived a repaint. See the test results under known limits.
+   map and unmap produced a full repaint, and the bug did not recur in the
+   three runs after the scrubber was implemented. One earlier run showed
+   an edge sliver that survived a repaint. See the test results under known limits.
 
 5. **Virtual monitor serial numbers change per session**, so mutter's own
    `monitors.xml` never matches. The daemon stores and re-applies scale and
