@@ -197,6 +197,54 @@ class LayoutKeyTest(unittest.TestCase):
 
 
 class DaemonTest(unittest.TestCase):
+    def test_monitor_notification_only_opens_input_for_the_active_capture(self):
+        spec = ("Meta-0", "vendor", "product", "serial")
+        mode = ("mode", 2560, 1600, 60, 1.0, [1.0, 2.0], {"is-current": True})
+        complete = (2, [(spec, [mode], {})],
+                    [(0, 0, 1.0, 0, True, [spec], {})], {})
+
+        for timing in ("early", "late", "retired"):
+            with self.subTest(timing=timing):
+                bus = Mock()
+                args = td.build_parser().parse_args([])
+                with patch.object(td.Gio, "bus_get_sync", return_value=bus), \
+                        patch.object(td, "Scrubber"):
+                    daemon = td.Daemon(args)
+                daemon._load_sprite = Mock(return_value=None)
+                daemon.layout._load = Mock(return_value={})
+                daemon.layout._save = Mock()
+                daemon.layout._state = Mock(side_effect=[
+                    complete if timing == "early" else (1, [], [], {}),
+                    complete, complete, complete,
+                ])
+                signal_callback = bus.signal_subscribe.call_args.args[-1]
+                open_args = (2560, 1600, 244, list(spec[1:]))
+
+                with patch.object(td.Capture, "start", autospec=True,
+                                  side_effect=lambda cap: cap.layout.wait_and_apply()), \
+                        patch.object(td.time, "monotonic", side_effect=[0, 0, 6]), \
+                        patch.object(td.time, "sleep"), patch.object(td.threading, "Timer"), \
+                        patch.object(td, "read_msg", side_effect=[("H", hello()), ConnectionError]), \
+                        patch.object(td.inputdev, "open_devices") as open_devices:
+                    daemon.handle_client(Mock())
+                    if timing == "early":
+                        open_devices.assert_called_once_with(*open_args)
+                    else:
+                        open_devices.assert_not_called()
+                    with patch.object(td.threading, "Thread") as thread:
+                        signal_callback()
+                    worker = thread.call_args.kwargs
+                    if timing == "retired":
+                        daemon.teardown("test retirement")
+                        reads = daemon.layout._state.call_count
+                        worker["target"](*worker["args"])
+                        self.assertEqual(daemon.layout._state.call_count, reads)
+                        open_devices.assert_not_called()
+                    else:
+                        worker["target"](*worker["args"])
+                        open_devices.assert_called_once_with(*open_args)
+                        self.assertIs(daemon.input, open_devices.return_value)
+
     def test_size_override_must_match_client_dimension_limits(self):
         self.assertEqual(td.parse_size("1280x800"), (1280, 800))
         parser = td.build_parser()

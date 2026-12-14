@@ -461,6 +461,7 @@ class Daemon:
         self.pointer_on = False
         self.scrubber = Scrubber()
         self.input = None               # virtual touchscreen + pen
+        self.pending_input_dpi = None
         self.sent = self.acked = 0
         self.ack_cond = threading.Condition()
         self.send_lock = threading.Lock()
@@ -480,6 +481,13 @@ class Daemon:
         with self.lock:
             if self.capture is capture:
                 self.layout.remember()
+                self._open_input_if_ready(capture)
+
+    def _open_input_if_ready(self, capture):
+        spec = self.layout.virtual_spec
+        if self.pending_input_dpi is not None and spec:
+            dpi, self.pending_input_dpi = self.pending_input_dpi, None
+            self.input = inputdev.open_devices(*capture.size, dpi, spec)
 
     # -- records from tdcap (tdcap-out thread) ------------------------------
 
@@ -667,8 +675,8 @@ class Daemon:
                         self.capture = capture
                     capture.start()
                     if not self.args.no_input:
-                        self.input = inputdev.open_devices(
-                            width, height, dpi, self.layout.virtual_spec)
+                        self.pending_input_dpi = dpi
+                        self._open_input_if_ready(capture)
                 else:
                     self.capture.command("idr")
             except Exception as exc:
@@ -740,6 +748,7 @@ class Daemon:
             if self.linger is not None:
                 self.linger.cancel()
                 self.linger = None
+            self.pending_input_dpi = None
             devices, self.input = self.input, None
             if devices is not None:
                 devices.close()
