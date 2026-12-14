@@ -7,6 +7,7 @@ import static org.junit.Assert.assertThrows;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Set;
 import org.junit.Test;
 
 public class DecoderSelectionTest {
@@ -52,6 +53,19 @@ public class DecoderSelectionTest {
                     if (tuned) throw new IOException("tuned configuration rejected");
                     return candidate.name();
                 }));
+    }
+
+    @Test
+    public void reconnectSkipsDecodersThatFailedBeforeTheirFirstFrame() throws IOException {
+        var hardware = new DecoderSelection.Candidate("hardware", true, true);
+        var software = new DecoderSelection.Candidate("software", false, false);
+        var candidates = List.of(hardware, software);
+        assertEquals("software", DecoderSelection.start(
+                DecoderSelection.remaining(candidates, Set.of("hardware")),
+                (candidate, tuned) -> candidate.name()));
+        var remaining = DecoderSelection.remaining(candidates, Set.of("hardware", "software"));
+        assertThrows(IOException.class, () -> DecoderSelection.start(remaining,
+                (candidate, tuned) -> candidate.name()));
     }
 
     @Test

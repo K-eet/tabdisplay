@@ -3,6 +3,7 @@ package com.tabdisplay;
 import java.io.IOException;
 import java.util.Comparator;
 import java.util.List;
+import java.util.Set;
 import java.util.function.Predicate;
 import java.util.stream.Collectors;
 
@@ -45,6 +46,12 @@ final class DecoderSelection {
             }
         }
         return mask;
+    }
+
+    static List<Candidate> remaining(List<Candidate> candidates, Set<String> failed) {
+        return candidates.stream()
+                .filter(candidate -> !failed.contains(candidate.name()))
+                .collect(Collectors.toList());
     }
 
     static <T> T start(List<Candidate> candidates, Starter<T> starter)
