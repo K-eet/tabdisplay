@@ -41,7 +41,15 @@ final class DecoderSelection {
         T start(Attempt attempt) throws IOException;
     }
 
-    static int advertisedMask(boolean hevcFailed, Predicate<Codec> supported) {
+    static int advertisedMask(boolean hevcFailed, Predicate<Codec> supportsPanel,
+                              Predicate<Codec> supportsMime) {
+        int mask = supportedMask(hevcFailed, supportsPanel);
+        if (mask == 0) mask = supportedMask(hevcFailed, supportsMime);
+        // Keep the handshake alive so the host can offer a smaller H.264 stream.
+        return mask != 0 ? mask : Wire.CODEC_H264;
+    }
+
+    private static int supportedMask(boolean hevcFailed, Predicate<Codec> supported) {
         int mask = 0;
         for (Codec codec : Codec.values()) {
             if ((!hevcFailed || codec != Codec.HEVC) && supported.test(codec)) {

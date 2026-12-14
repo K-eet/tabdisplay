@@ -15,13 +15,27 @@ public class DecoderSelectionTest {
     public void failedHevcIsNotOfferedOnTheNextHello() {
         List<DecoderSelection.Codec> queried = new ArrayList<>();
         assertEquals(Wire.CODEC_HEVC | Wire.CODEC_H264,
-                DecoderSelection.advertisedMask(false, codec -> true));
+                DecoderSelection.advertisedMask(false, codec -> true, codec -> false));
         assertEquals(Wire.CODEC_H264, DecoderSelection.advertisedMask(true, codec -> {
             queried.add(codec);
             return true;
-        }));
+        }, codec -> false));
         assertEquals(List.of(DecoderSelection.Codec.H264), queried);
-        assertEquals(0, DecoderSelection.advertisedMask(true, codec -> false));
+    }
+
+    @Test
+    public void emptyPanelProbeFallsBackToDecodersByMimeWithoutReadvertisingFailedHevc() {
+        assertEquals(Wire.CODEC_HEVC,
+                DecoderSelection.advertisedMask(false, codec -> false,
+                        codec -> codec == DecoderSelection.Codec.HEVC));
+        assertEquals(Wire.CODEC_H264,
+                DecoderSelection.advertisedMask(true, codec -> false, codec -> true));
+    }
+
+    @Test
+    public void noKnownDecoderStillAllowsAnH264ConfigurationFromTheHost() {
+        assertEquals(Wire.CODEC_H264,
+                DecoderSelection.advertisedMask(false, codec -> false, codec -> false));
     }
 
     @Test
