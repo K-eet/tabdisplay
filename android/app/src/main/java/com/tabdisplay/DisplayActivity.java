@@ -374,7 +374,7 @@ public class DisplayActivity extends Activity implements SurfaceHolder.Callback 
         }
     }
 
-    private void resizeVideoSurface(int width, int height) {
+    void resizeVideoSurface(int width, int height) {
         // The compositor scales the stream to the view; the pointer follows.
         streamWidth = width;
         streamHeight = height;
@@ -382,7 +382,7 @@ public class DisplayActivity extends Activity implements SurfaceHolder.Callback 
         refreshPointer();
     }
 
-    static float pointerScale(int viewSize, int streamSize) {
+    private static float pointerScale(int viewSize, int streamSize) {
         return viewSize > 0 && streamSize > 0 ? (float) viewSize / streamSize : 1f;
     }
 
@@ -424,7 +424,7 @@ public class DisplayActivity extends Activity implements SurfaceHolder.Callback 
         if (pointer.getVisibility() != want) pointer.setVisibility(want);
     }
 
-    private void onPointerMessage(ByteBuffer b) {
+    void onPointerMessage(ByteBuffer b) {
         synchronized (pointerLock) {
             ptrX = b.getInt();
             ptrY = b.getInt();
@@ -433,7 +433,7 @@ public class DisplayActivity extends Activity implements SurfaceHolder.Callback 
         }
     }
 
-    private void onSpriteMessage(ByteBuffer b) {
+    void onSpriteMessage(ByteBuffer b) {
         int w = b.getInt(), h = b.getInt(), hx = b.getInt(), hy = b.getInt();
         Bitmap bmp = null;
         if (w > 0 && h > 0 && b.remaining() >= w * h * 4) {
@@ -449,6 +449,21 @@ public class DisplayActivity extends Activity implements SurfaceHolder.Callback 
             hotY = hy;
             queuePointerUpdate();
         }
+    }
+
+    static MediaFormat decoderFormat(String mime, int width, int height) {
+        MediaFormat fmt = MediaFormat.createVideoFormat(mime, width, height);
+        fmt.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, Wire.MAX_VIDEO_INPUT);
+        // Ask for frames out as soon as they are decodable, at the
+        // highest clock the SoC offers. The vendor keys are Qualcomm's
+        // spelling of the same request; unknown keys are ignored.
+        fmt.setInteger(MediaFormat.KEY_LOW_LATENCY, 1);
+        fmt.setInteger(MediaFormat.KEY_PRIORITY, 0);
+        fmt.setInteger(MediaFormat.KEY_FRAME_RATE, FRAME_RATE);
+        fmt.setInteger(MediaFormat.KEY_OPERATING_RATE, OPERATING_RATE);
+        fmt.setInteger("vendor.qti-ext-dec-low-latency.enable", 1);
+        fmt.setInteger("vendor.qti-ext-dec-picture-order.enable", 1);
+        return fmt;
     }
 
     // ------------------------------------------------------------------
@@ -560,17 +575,7 @@ public class DisplayActivity extends Activity implements SurfaceHolder.Callback 
                 throws IOException {
             String mime = codec == 1 ? MediaFormat.MIMETYPE_VIDEO_HEVC
                     : MediaFormat.MIMETYPE_VIDEO_AVC;
-            MediaFormat fmt = MediaFormat.createVideoFormat(mime, width, height);
-            fmt.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, Wire.MAX_VIDEO_INPUT);
-            // Ask for frames out as soon as they are decodable, at the
-            // highest clock the SoC offers. The vendor keys are Qualcomm's
-            // spelling of the same request; unknown keys are ignored.
-            fmt.setInteger(MediaFormat.KEY_LOW_LATENCY, 1);
-            fmt.setInteger(MediaFormat.KEY_PRIORITY, 0);
-            fmt.setInteger(MediaFormat.KEY_FRAME_RATE, FRAME_RATE);
-            fmt.setInteger(MediaFormat.KEY_OPERATING_RATE, OPERATING_RATE);
-            fmt.setInteger("vendor.qti-ext-dec-low-latency.enable", 1);
-            fmt.setInteger("vendor.qti-ext-dec-picture-order.enable", 1);
+            MediaFormat fmt = decoderFormat(mime, width, height);
             // Prefer a decoder that advertises low-latency operation; on
             // Qualcomm that is a separate component (…decoder.low_latency).
             MediaFormat probe = MediaFormat.createVideoFormat(mime, width, height);

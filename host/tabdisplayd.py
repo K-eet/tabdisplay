@@ -160,7 +160,6 @@ class Layout:
                                if not Layout._virtual(m[0])))
 
     def wait_and_apply(self, timeout=5.0):
-        self.settled = False
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             serial, monitors, logical, _ = self._state()
@@ -271,6 +270,7 @@ class Capture:
                                   Gio.DBusCallFlags.NONE, 5000, None)
 
     def start(self):
+        self.layout.settled = False
         (self.session,) = self._call(
             "/org/gnome/Mutter/ScreenCast", SC, "CreateSession",
             GLib.Variant("(a{sv})", ({},)), "(o)")

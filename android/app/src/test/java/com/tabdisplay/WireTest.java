@@ -12,6 +12,7 @@ import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.SequenceInputStream;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.Arrays;
@@ -82,6 +83,19 @@ public class WireTest {
         Wire w = new Wire(new ByteArrayInputStream(msg('V', new byte[Wire.MAX_MSG])));
         assertTrue(w.next());
         assertEquals(Wire.MAX_VIDEO_INPUT, w.length() - Wire.VIDEO_HEADER);
+    }
+
+    @Test
+    public void bufferGrowthStaysWithinTheWireLimit() throws IOException {
+        byte[] first = msg('V', new byte[5 << 20]);
+        byte[] second = msg('V', new byte[6 << 20]);
+        Wire w = new Wire(new SequenceInputStream(new ByteArrayInputStream(first),
+                new ByteArrayInputStream(second)));
+        assertTrue(w.next());
+        assertEquals(5 << 20, w.length());
+        assertTrue(w.next());
+        assertEquals(6 << 20, w.length());
+        assertTrue(w.payload().length <= 8 << 20);
     }
 
     @Test
