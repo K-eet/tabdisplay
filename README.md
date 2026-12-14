@@ -23,7 +23,7 @@ resting on the glass is ignored while the pen is near.
 | `host/scrub.py` | Forces a repaint to clear a mutter stale-pointer bug |
 | `android/` | Receiver app (`DisplayActivity`, `Wire`) |
 | `install.sh` | Builds everything, installs the udev rule and systemd user service |
-| `bench/` | Load generator, fake client, capture probes used for the numbers below |
+| `bench/` | Load generator, fake client, and capture probes |
 | `tests/test_host.py` | Host tests (no tablet, no compositor needed) |
 | [Architecture](docs/architecture.md) | Design tradeoffs, measurements, and what was verified |
 
@@ -32,11 +32,17 @@ resting on the glass is ignored while the pen is near.
 GNOME Shell 46 on Wayland, a GPU with VAAPI H.264 encode, PipeWire, Xwayland.
 
 ```sh
-sudo apt-get install -y build-essential pkg-config adb ffmpeg \
-    libpipewire-0.3-dev libavcodec-dev libavfilter-dev libavutil-dev libdrm-dev
+sudo apt-get install -y build-essential pkg-config adb python3-gi gir1.2-glib-2.0 \
+    libpipewire-0.3-dev libavcodec-dev libavfilter-dev libavutil-dev libdrm-dev \
+    libx11-6 libxfixes3
 ```
 
-Android app: JDK 17 (`/usr/lib/jvm/java-17-openjdk-amd64`) and the Android SDK.
+Use the distro's `python3` with these system packages, not a virtual
+environment or a separately installed interpreter.
+The GTK bench tools also need `gir1.2-gtk-4.0`.
+
+Android app: JDK 17 and Android SDK Platform 34 and Build-Tools 34.0.0.
+Set `JAVA_HOME` to the JDK and `ANDROID_HOME` to the SDK.
 Tablet: USB debugging on, this computer authorised.
 
 ## Install
@@ -52,10 +58,12 @@ Logs: `journalctl --user -u tabdisplay -f`.
 
 ## Run by hand
 
+Stop the user service first if it is already running; it uses port 7070.
+
 ```sh
 make -C host
-python3 host/tabdisplayd.py --serial <adb serial>
 python3 host/tabdisplayd.py --help
+python3 host/tabdisplayd.py --serial "$(adb get-serialno)"
 ```
 
 Useful options: `--no-input` (display only), `--scale 1.75` (initial display scale), `--cursor embedded`
@@ -70,12 +78,26 @@ captured to the tablet handing it to its display.
 
 ## Test
 
+Build and unit-test without a tablet or compositor, from the repo root:
+
 ```sh
-python3 -m unittest tests.test_host
-cd android && JAVA_HOME=/usr/lib/jvm/java-17-openjdk-amd64 ./gradlew testDebugUnitTest
-python3 host/tabdisplayd.py --no-adb & python3 bench/fakeclient.py 5   # end to end, no tablet
-python3 bench/inputwatch.py meta & python3 bench/fakeclient.py 7 2560x1600 7070 input   # touch + pen
+make -C host
+python3 -m unittest discover -s tests
+(cd android && ./gradlew assembleDebug testDebugUnitTest)
 ```
+
+For video end to end without a tablet, run the following in separate
+terminals on a supported GNOME Wayland session with VAAPI. Start the client
+after the daemon logs that it is listening:
+
+```sh
+python3 host/tabdisplayd.py --no-adb --no-input
+python3 bench/fakeclient.py 5
+```
+
+To check touch and pen, start the app with input enabled and wait for its
+virtual monitor to appear. Run `python3 bench/inputwatch.py meta` on the host,
+then touch and draw on the tablet.
 
 ## Wire protocol (v4)
 
