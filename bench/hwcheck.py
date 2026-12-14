@@ -701,11 +701,9 @@ def check_refinement(ctx):
     for mode in ("vbr", "cbr"):
         with ctx.daemon(mode, "--rc", mode, trace="refine") as log:
             wait_stream(ctx, log)
-            motion(ctx, f"{mode}-motion", 5)
-            offset = len(read_log(log))
-            ctx.wait(log, "requested idle refinement", offset)
-            wait_stream(ctx, log, offset)
-    return "Both VBR and CBR requested idle refinement after motion and logged video delivery."
+            ctx.ready(f"{mode.upper()}: Drag a window with detailed text on the tablet display, then hold it still. "
+                      "Watch whether the image sharpens shortly after motion stops.")
+    return ctx.judge("Did the idle image sharpen after motion stopped in both VBR and CBR?")
 
 
 def check_install(ctx):

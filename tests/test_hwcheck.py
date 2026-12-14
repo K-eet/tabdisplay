@@ -192,6 +192,16 @@ class ReportTest(unittest.TestCase):
 
 
 class HardwareHelpersTest(unittest.TestCase):
+    def test_idle_refinement_uses_the_owners_verdict_for_both_modes(self):
+        ctx = Mock(spec=hw.CheckSession)
+        ctx.daemon.side_effect = [nullcontext(Path(mode + ".log")) for mode in ("vbr", "cbr")]
+        ctx.judge.return_value = ("fail", "Only VBR sharpened.")
+        self.assertEqual(hw.check_refinement(ctx), ("fail", "Only VBR sharpened."))
+        self.assertEqual([call.args[0] for call in ctx.daemon.call_args_list], ["vbr", "cbr"])
+        self.assertEqual([call.args[0].split(":")[0] for call in ctx.ready.call_args_list], ["VBR", "CBR"])
+        self.assertEqual(ctx.wait.call_count, 2)
+        ctx.judge.assert_called_once()
+
     def test_daemon_uses_layout_file_inside_check_artifacts(self):
         with TemporaryDirectory() as root:
             directory = Path(root)
