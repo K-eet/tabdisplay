@@ -25,7 +25,7 @@ resting on the glass is ignored while the pen is near.
 | `install.sh` | Builds everything, installs the udev rule and systemd user service |
 | `bench/` | Load generator, fake client, capture probes used for the numbers below |
 | `tests/test_host.py` | Host tests (no tablet, no compositor needed) |
-| `notes_2026-11-11.md` | Why it is built this way: measurements and mutter quirks |
+| [Architecture](docs/architecture.md) | Design tradeoffs, measurements, and what was verified |
 
 ## Requirements
 
@@ -83,6 +83,9 @@ Both directions: `[u8 type][u32 LE length][payload]`. The message catalogue is
 in the docstring of `host/tabdisplayd.py`; video, pointer and sprite records
 are defined in `host/tdcap.c`. Daemon and app must be the same version; a
 mismatch is refused at the hello.
+
+For a wire change, bump `VERSION` in `host/tabdisplayd.py` and `Wire.java`,
+rebuild the daemon and app together, then reinstall the APK.
 
 The daemon listens on `127.0.0.1` only; the stream is unauthenticated.
 
