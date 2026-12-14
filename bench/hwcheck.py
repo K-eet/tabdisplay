@@ -18,16 +18,26 @@ import threading
 import time
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
-from datetime import datetime, timedelta
+from datetime import datetime
 from pathlib import Path
 from typing import Callable
 
 ROOT = Path(__file__).resolve().parents[1]
 PYTHON = "/usr/bin/python3"
 PORT = 7070
+SYNTHETIC_PORT = 7071
+ADB_PORT = f"tcp:{PORT}"
 APP = "com.tabdisplay"
 ACTIVITY = APP + "/.DisplayActivity"
-MAX_RECORD = 8 * 1024 * 1024
+RECORD_HEADER = struct.Struct("<cI")
+ACK_LATENCY = "capture_to_decoder_release_ack_ms"
+MOTION_WINDOW = "hwcheck: motion window "
+MOTION_DURATION_S = 20
+MIN_MOTION_WINDOWS = 2
+VAAPI_BASELINE_FPS = 60.0
+VAAPI_MIN_ACKS_PER_SECOND = 59.0
+VAAPI_MAX_P50_MS = 41.0
+VAAPI_MAX_P95_MS = 57.0
 NUMBER = r"(\d+\.\d)"
 STATS = re.compile((
     r"(?<![\d.-]){n} fps, {n} Mbit/s \| capture->on-screen ms: "
@@ -46,6 +56,25 @@ class StatsSample:
     relay_ms: float
     tablet_ms: float
     link_rtt_ms: float
+    source: str = "daemon"
+    peer_type: str = "tablet"
+
+    @property
+    def ack_latency(self):
+        return {"p50": self.p50_ms, "p95": self.p95_ms, "max": self.max_ms}
+
+    def to_dict(self):
+        data = asdict(self)
+        for key in ("p50_ms", "p95_ms", "max_ms"):
+            del data[key]
+        data[ACK_LATENCY if self.peer_type == "tablet" else "synthetic_ack_ms"] = self.ack_latency
+        return data
+
+    @classmethod
+    def from_dict(cls, data):
+        data = dict(data)
+        latency = data.pop(ACK_LATENCY if data["peer_type"] == "tablet" else "synthetic_ack_ms")
+        return cls(**data, **{key + "_ms": value for key, value in latency.items()})
 
 
 @dataclass
@@ -57,24 +86,49 @@ class CheckOutcome:
     note: str = ""
     artifacts: list[str] = field(default_factory=list)
     screenshots: list[str] = field(default_factory=list)
-    stats: list[StatsSample] = field(default_factory=list)
+    tablet_stats: list[StatsSample] = field(default_factory=list)
+    synthetic_stats: list[StatsSample] = field(default_factory=list)
     measurements: dict = field(default_factory=dict)
+    identity: dict = field(default_factory=dict)
+    attempts: list[dict] = field(default_factory=list)
+    tablet: dict | None = None
+
+    def to_dict(self):
+        data = asdict(self)
+        for group in ("tablet_stats", "synthetic_stats"):
+            data[group] = [sample.to_dict() for sample in getattr(self, group)]
+        return data
 
 
 @dataclass
 class RunReport:
-    machine: dict
+    machine_facts: dict
     artifacts_dir: str
     outcomes: list[CheckOutcome] = field(default_factory=list)
+    service_restore_errors: list[str] = field(default_factory=list)
 
     @classmethod
     def load(cls, path):
         data = json.loads(path.read_text())
+        if "machine_facts" not in data:
+            raise ValueError("Saved report has no verifiable hardware identity; start a new run.")
         outcomes = []
         for item in data["outcomes"]:
-            item["stats"] = [StatsSample(**sample) for sample in item["stats"]]
+            for group in ("tablet_stats", "synthetic_stats"):
+                item[group] = [StatsSample.from_dict(sample) for sample in item[group]]
             outcomes.append(CheckOutcome(**item))
-        return cls(data["machine"], data["artifacts_dir"], outcomes)
+        return cls(data["machine_facts"], data["artifacts_dir"], outcomes, data["service_restore_errors"])
+
+    def record(self, outcome):
+        existing = next((item for item in self.outcomes if item.id == outcome.id), None)
+        attempt = outcome.to_dict()
+        for key in ("number", "id", "attempts"):
+            del attempt[key]
+        outcome.attempts = [*(existing.attempts if existing else []), attempt]
+        self.outcomes = sorted([item for item in self.outcomes if item.id != outcome.id] + [outcome],
+                               key=lambda item: item.number)
+        backends = self.machine_facts["encoder_backend"]
+        backends[:] = sorted(set(backends + outcome.identity["backend"]))
 
     def save(self, path):
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -83,7 +137,7 @@ class RunReport:
             with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
                                              delete=False) as stream:
                 temporary = Path(stream.name)
-                json.dump(asdict(self), stream, indent=2)
+                json.dump({**vars(self), "outcomes": [item.to_dict() for item in self.outcomes]}, stream, indent=2)
                 stream.write("\n")
                 stream.flush()
                 os.fsync(stream.fileno())
@@ -102,30 +156,33 @@ class CheckSpec:
     run: Callable
 
 
-def parse_stats(text: str) -> list[StatsSample]:
-    return [StatsSample(*map(float, match.groups())) for match in STATS.finditer(text)]
+def parse_stats(text: str, peer_type="tablet") -> list[StatsSample]:
+    return [StatsSample(*map(float, match.groups()), peer_type=peer_type) for match in STATS.finditer(text)]
 
 
 def benchmark_measurements(samples: list[StatsSample]) -> dict:
     if not samples:
         return {}
-    return {"fps": min(s.fps for s in samples), "p50_ms": max(s.p50_ms for s in samples),
-            "p95_ms": max(s.p95_ms for s in samples), "max_ms": max(s.max_ms for s in samples),
+    return {"fps": min(s.fps for s in samples),
+            ACK_LATENCY: {key: max(s.ack_latency[key] for s in samples) for key in ("p50", "p95", "max")},
             "all_windows_acknowledged": all(s.p50_ms > 0 and s.p95_ms > 0 for s in samples)}
 
 
 def meets_baseline(measurements: dict) -> bool:
     return bool(measurements and measurements.get("all_windows_acknowledged", True)
-                and measurements["fps"] >= 60.0
-                and 0 < measurements["p50_ms"] <= 41.0
-                and 0 < measurements["p95_ms"] <= 57.0)
+                and measurements["fps"] >= VAAPI_BASELINE_FPS
+                and 0 < measurements[ACK_LATENCY]["p50"] <= VAAPI_MAX_P50_MS
+                and 0 < measurements[ACK_LATENCY]["p95"] <= VAAPI_MAX_P95_MS)
+
+
+def requested_checks(only, first):
+    return [spec for spec in CHECKS if spec.number >= first
+            and (only is None or spec.number in only)]
 
 
 def selected_checks(only, first, outcomes):
-    complete = {(item.number, item.id) for item in outcomes if item.status in {"pass", "fail"}}
-    return [spec for spec in CHECKS if spec.number >= first
-            and (only is None or spec.number in only)
-            and (spec.number, spec.id) not in complete]
+    complete = {item.id for item in outcomes if item.status == "pass"}
+    return [spec for spec in requested_checks(only, first) if spec.id not in complete]
 
 
 class QuitRun(Exception):
@@ -201,22 +258,59 @@ def machine_facts(runner, serial):
     except (OSError, ValueError, subprocess.TimeoutExpired):
         checks = []
     return {
+        "hostname": platform.node(),
         "os": os_name,
         "kernel": platform.release(),
+        "cpu": fact(runner, "lscpu") or platform.machine(),
+        "gpu": gpu_facts(runner),
+        "encoder_backend": [],
         "gnome_shell": fact(runner, "gnome-shell", "--version"),
         "session_type": os.environ.get("XDG_SESSION_TYPE"),
         "git_branch": fact(runner, "git", "branch", "--show-current"),
         "git_commit": fact(runner, "git", "rev-parse", "HEAD"),
         "preflight": checks,
         "preflight_summary": {s: sum(c["status"] == s for c in checks) for s in ("PASS", "WARN", "FAIL")},
-        "tablet": {key: fact(runner, *adb_args(serial, "shell", "getprop", prop))
+        "tablet": {"serial": serial, **{key: fact(runner, *adb_args(serial, "shell", "getprop", prop))
                    for key, prop in (("model", "ro.product.model"), ("release", "ro.build.version.release"),
-                                     ("api", "ro.build.version.sdk"))} if serial else None,
+                                     ("api", "ro.build.version.sdk"))}} if serial else None,
     }
 
 
+def gpu_facts(runner):
+    nodes = {}
+    for node in sorted(Path("/dev/dri").glob("renderD*")):
+        device = (Path("/sys/class/drm") / node.name / "device").resolve()
+        identifiers = {}
+        for name in ("vendor", "device"):
+            try:
+                identifiers[name] = (device / name).read_text().strip()
+            except OSError:
+                pass
+        nodes[str(node)] = {"device_path": str(device), **identifiers}
+    pci = fact(runner, "lspci", "-Dnn") or ""
+    return {"render_nodes": nodes, "pci": [line for line in pci.splitlines() if " [03" in line]}
+
+
+def hardware_identity(facts):
+    return {"host": facts["hostname"], "gpu": facts["gpu"],
+            "tablet_serial": (facts["tablet"] or {}).get("serial")}
+
+
+def validate_resume(saved, current):
+    previous, now = hardware_identity(saved), hardware_identity(current)
+    if not previous["host"] or not now["host"]:
+        raise ValueError("Cannot verify hardware identity: missing hostname.")
+    for key in previous:
+        if key == "tablet_serial" and not previous[key]:
+            continue
+        if previous[key] != now[key]:
+            raise ValueError(f"Cannot resume on different hardware: {key} does not match the saved report.")
+    if not previous["tablet_serial"]:
+        saved["tablet"] = current["tablet"]
+
+
 @contextmanager
-def prevent_udev_restart(runner, name, say):
+def prevent_udev_restart(runner, name, restore_error):
     service = ("systemctl", "--user")
     if fact(runner, *service, "show", "--property=LoadState", "--value", name) != "loaded":
         yield
@@ -234,16 +328,17 @@ def prevent_udev_restart(runner, name, say):
     finally:
         Path(guard.name).unlink(missing_ok=True)
         if fact(runner, *service, "daemon-reload") is None:
-            say("Could not reload systemd after removing the restart guard; run systemctl --user daemon-reload.")
+            restore_error("Could not reload systemd after removing the restart guard; run systemctl --user daemon-reload.")
 
 
 @contextmanager
-def paused_service(runner, say):
+def paused_service(runner, say, restore_error=None):
+    restore_error = restore_error or say
     service, name = ("systemctl", "--user"), "tabdisplay.service"
     active = fact(runner, *service, "is-active", name) == "active"
     stopped = False
     try:
-        with prevent_udev_restart(runner, name, say):
+        with prevent_udev_restart(runner, name, restore_error):
             if active:
                 say("Stopping active tabdisplay.service; it will be restarted on exit.")
                 success(runner.command(*service, "stop", name), "Could not stop tabdisplay.service")
@@ -251,15 +346,17 @@ def paused_service(runner, say):
             yield
     finally:
         if stopped and fact(runner, *service, "start", name) is None:
-            say("Could not restart tabdisplay.service. Reconnect the tablet or start it manually.")
+            restore_error("Could not restart tabdisplay.service. Reconnect the tablet or start it manually.")
 
 
 class CheckSession:
-    def __init__(self, spec, directory, serial, runner, ask, say):
+    def __init__(self, spec, directory, serial, runner, ask, say, facts=None):
         self.spec, self.directory, self.serial = spec, directory, serial
         self.runner, self.ask, self.say = runner, ask, say
         self.screenshots = []
         self.measurements = {}
+        self.facts = facts
+        self.daemon_logs = {}
 
     def ready(self, prompt):
         response = self.ask(prompt + " [Enter when ready, s skip, q quit] ").strip().lower()
@@ -307,10 +404,14 @@ class CheckSession:
         command = ([PYTHON, str(Path(__file__).resolve()), "_trace_daemon", trace, str(self.directory)]
                    if trace else [PYTHON, "host/tabdisplayd.py"])
         command += ["--no-adb", "--no-input"] if local else ["--serial", self.serial]
+        port = SYNTHETIC_PORT if local else PORT
         log = self.directory / f"{name}.log"
+        self.daemon_logs[log] = "fakeclient" if local else "tablet"
         layout = self.directory / layout_name
-        with self.runner.process([*command, *options, "--layout-file", str(layout)], log) as proc:
-            self.wait(log, "listening on 127.0.0.1:7070", process=proc)
+        sprite = self.directory / f"{name}-sprite.bin"
+        with self.runner.process([*command, "--port", str(port), *options, "--sprite-file", str(sprite),
+                                  "--layout-file", str(layout)], log) as proc:
+            self.wait(log, f"listening on 127.0.0.1:{port}", process=proc)
             yield log
         if proc.returncode:
             raise OSError(f"Daemon exited with status {proc.returncode}; see {log.name}")
@@ -341,44 +442,78 @@ def success(result, detail):
     return text_output(result)
 
 
-def trace_daemon(mode, directory):
-    """Instrument just this daemon subprocess; the installed daemon is unchanged."""
-    if mode == "cursor":
-        os.environ["TABDISPLAY_DEBUG"] = "1"
-    sys.path.insert(0, str(ROOT / "host"))
-    import tabdisplayd as td
+def process_cpu_seconds(pid):
+    if pid is not None:
+        try:
+            fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+            return sum(map(int, fields[11:13])) / os.sysconf("SC_CLK_TCK")
+        except (OSError, ValueError, IndexError):
+            pass
+    return None
 
-    class HeldVideoPipe:
-        def __init__(self, pipe, release):
-            self.pipe, self.release = pipe, release
-            self.capacity = fcntl.fcntl(pipe, fcntl.F_GETPIPE_SZ)
-            self.held = False
 
-        def read(self, size):
-            if self.held:
-                self.release.wait()
-            data = self.pipe.read(size)
-            if (size == 5 and len(data) == 5 and data[:1] == b"V"
-                    and int.from_bytes(data[1:], "little") > self.capacity
-                    and (directory / "hold-pipe").exists() and not self.release.is_set()):
+def trace_motion_stats(td):
+    capture_pid = None
+
+    class MotionCapture(td.Capture):
+        def _pump(self):
+            nonlocal capture_pid
+            capture_pid = self.proc.pid
+            super()._pump()
+
+    class MotionStats(td.Stats):
+        def reset(self):
+            previous = getattr(self, "cpu", {})
+            current = {"tabdisplayd": (os.getpid(), process_cpu_seconds(os.getpid())),
+                       "tdcap": (capture_pid, process_cpu_seconds(capture_pid))}
+            if previous:
+                self.window = {"start": self.t0, "ack_count": len(self.latency), "cpu_seconds": {}}
+                for name, (pid, total) in current.items():
+                    previous_pid, previous_total = previous[name]
+                    if pid == previous_pid and total is not None and previous_total is not None:
+                        self.window["cpu_seconds"][name] = total - previous_total
+            self.cpu = current
+            super().reset()
+            if previous:
+                self.window["end"] = self.t0
+
+        def report(self):
+            line = super().report()
+            self.window["stats"] = parse_stats(line)[0].to_dict() if line else None
+            td.log.info("%s%s", MOTION_WINDOW, json.dumps(self.window))
+            return line
+
+    td.Capture, td.Stats = MotionCapture, MotionStats
+
+
+class HeldVideoPipe:
+    def __init__(self, pipe, release, arm, log):
+        self.pipe, self.release, self.arm, self.log = pipe, release, arm, log
+        self.capacity = fcntl.fcntl(pipe, fcntl.F_GETPIPE_SZ)
+        self.held = False
+
+    def read(self, size):
+        if self.held:
+            self.release.wait()
+        data = self.pipe.read(size)
+        if size == len(data) == RECORD_HEADER.size:
+            kind, length = RECORD_HEADER.unpack(data)
+            if kind == b"V" and length > self.capacity and self.arm.exists() and not self.release.is_set():
                 self.held = True
-                td.log.info("hwcheck: video record exceeds pipe capacity; holding its body read")
-            return data
+                self.log.info("hwcheck: video record exceeds pipe capacity; holding its body read")
+        return data
 
-    class TracedCapture(td.Capture):
+
+def trace_capture_shutdown(td, arm=None):
+    class ShutdownCapture(td.Capture):
         def __init__(self, *args):
             super().__init__(*args)
             self.release = threading.Event()
 
         def _pump(self):
-            if mode == "midwrite":
-                self.proc.stdout = HeldVideoPipe(self.proc.stdout, self.release)
+            if arm is not None:
+                self.proc.stdout = HeldVideoPipe(self.proc.stdout, self.release, arm, td.log)
             super()._pump()
-
-        def command(self, word):
-            super().command(word)
-            if word == "refine":
-                td.log.info("hwcheck: requested idle refinement")
 
         def stop(self):
             proc = self.proc
@@ -397,18 +532,41 @@ def trace_daemon(mode, directory):
             if proc is not None:
                 td.log.info("hwcheck: tdcap exit after EOF: %s", proc.poll())
 
-    class SmallSendBuffer:
-        def __init__(self, conn):
-            self.conn = conn
+    td.Capture = ShutdownCapture
 
-        def setsockopt(self, level, option, value):
-            if (level, option) == (socket.SOL_SOCKET, socket.SO_SNDBUF):
-                value = 2048
-            self.conn.setsockopt(level, option, value)
 
-        def __getattr__(self, name):
-            return getattr(self.conn, name)
+def trace_refinement(td):
+    class RefinementCapture(td.Capture):
+        def command(self, word):
+            super().command(word)
+            if word == "refine":
+                td.log.info("hwcheck: requested idle refinement")
 
+    td.Capture = RefinementCapture
+
+
+class SmallSendBuffer:
+    def __init__(self, conn):
+        self.conn = conn
+
+    def setsockopt(self, level, option, value):
+        if (level, option) == (socket.SOL_SOCKET, socket.SO_SNDBUF):
+            value = 2048
+        self.conn.setsockopt(level, option, value)
+
+    def __getattr__(self, name):
+        return getattr(self.conn, name)
+
+
+def trace_stalled_write(td):
+    class StalledWriteDaemon(td.Daemon):
+        def handle_client(self, conn):
+            super().handle_client(SmallSendBuffer(conn))
+
+    td.Daemon = StalledWriteDaemon
+
+
+def trace_late_layout(td):
     class LateLayout(td.Layout):
         def wait_and_apply(self, timeout=5.0):
             real_state = self._state
@@ -424,14 +582,33 @@ def trace_daemon(mode, directory):
             finally:
                 del self._state
 
-    class TracedDaemon(td.Daemon):
-        def handle_client(self, conn):
-            super().handle_client(SmallSendBuffer(conn) if mode == "stalled-write" else conn)
+    td.Layout = LateLayout
 
-    td.Capture = TracedCapture
-    td.Daemon = TracedDaemon
-    if mode == "late-layout":
-        td.Layout = LateLayout
+
+def daemon_module():
+    host = str(ROOT / "host")
+    if host not in sys.path:
+        sys.path.insert(0, host)
+    import tabdisplayd as td
+    return td
+
+
+def trace_daemon(mode, directory):
+    """Instrument just this daemon subprocess; the installed daemon is unchanged."""
+    if mode == "cursor":
+        os.environ["TABDISPLAY_DEBUG"] = "1"
+    td = daemon_module()
+
+    if mode == "motion":
+        trace_motion_stats(td)
+    elif mode in {"midwrite", "shutdown"}:
+        trace_capture_shutdown(td, directory / "hold-pipe" if mode == "midwrite" else None)
+    elif mode == "refine":
+        trace_refinement(td)
+    elif mode == "late-layout":
+        trace_late_layout(td)
+    elif mode == "stalled-write":
+        trace_stalled_write(td)
     del sys.argv[1:4]
     return td.main()
 
@@ -468,21 +645,51 @@ def tablet_time(ctx, label):
     return stamp[0]
 
 
+def fakeclient_command(seconds, size):
+    return [PYTHON, "bench/fakeclient.py", seconds, size, str(SYNTHETIC_PORT)]
+
+
 def fakeclient(ctx, label, seconds="5", size="2560x1600"):
-    output = success(ctx.command(label, PYTHON, "bench/fakeclient.py", seconds, size, timeout=25),
+    output = success(ctx.command(label, *fakeclient_command(seconds, size), timeout=25),
                      f"Fake client failed; see {label}.log")
     require("first frame is a keyframe: True" in output, "Fake client did not receive a keyframe")
 
 
+def trace_motion():
+    import motion as workload
+
+    class TimedScroller(workload.Scroller):
+        def _tick(self, *args):
+            now = time.monotonic()
+            if bounds[0] is None:
+                bounds[0] = now
+            bounds[1] = now
+            return super()._tick(*args)
+
+    bounds = [None, None]
+    workload.Scroller = TimedScroller
+    del sys.argv[1]
+    workload.main()
+    if bounds[0] is not None:
+        print(f"hwcheck: workload {bounds[0]} {bounds[1]}")
+
+
 def motion(ctx, label, seconds):
-    result = ctx.command(label, PYTHON, "bench/motion.py", "meta", str(seconds), timeout=seconds + 15)
+    result = ctx.command(label, PYTHON, str(Path(__file__).resolve()), "_trace_motion", "meta", str(seconds),
+                         timeout=seconds + 15)
     out = success(result, "Motion benchmark failed")
-    require("meta" in out.lower() and b"no monitor matched" not in result.stderr,
-            "Motion benchmark did not find the virtual monitor")
+    bounds = re.search(r"^hwcheck: workload ([\d.]+) ([\d.]+)$", out, re.MULTILINE)
+    require(bounds and b"no monitor matched" not in result.stderr,
+            "Motion benchmark did not render on the virtual monitor")
+    start, end = map(float, bounds.groups())
+    require(end > start, "Motion benchmark rendered no sustained workload")
+    return start, end
 
 
-def hello(version=5, width=2560, height=1600):
-    return struct.pack("<cI4sHIIII", b"H", 22, b"TABD", version, width, height, 244, 3)
+def hello(version=None, width=2560, height=1600):
+    if version is None:
+        version = daemon_module().VERSION
+    return record(b"H", b"TABD" + struct.pack("<HIIII", version, width, height, 244, 3))
 
 
 def connect_peer(receive_buffer=None):
@@ -491,7 +698,7 @@ def connect_peer(receive_buffer=None):
         peer.settimeout(10)
         if receive_buffer is not None:
             peer.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, receive_buffer)
-        peer.connect(("127.0.0.1", PORT))
+        peer.connect(("127.0.0.1", SYNTHETIC_PORT))
     except BaseException:
         peer.close()
         raise
@@ -499,14 +706,14 @@ def connect_peer(receive_buffer=None):
 
 
 def record(kind, payload):
-    return struct.pack("<cI", kind, len(payload)) + payload
+    return daemon_module().pack_msg(kind.decode("ascii"), payload)
 
 
 def read_record(stream):
-    head = stream.read(5)
-    require(len(head) == 5, "Peer closed before a record arrived")
-    kind, length = struct.unpack("<cI", head)
-    require(length <= MAX_RECORD, "Peer advertised an oversized record")
+    head = stream.read(RECORD_HEADER.size)
+    require(len(head) == RECORD_HEADER.size, "Peer closed before a record arrived")
+    kind, length = RECORD_HEADER.unpack(head)
+    require(length <= daemon_module().MAX_MSG, "Peer advertised an oversized record")
     body = stream.read(length)
     require(len(body) == length, "Peer closed inside a record")
     return kind, body
@@ -518,13 +725,13 @@ def serve_tablet(ctx, label, exchange):
         listener.bind(("127.0.0.1", PORT))
         listener.listen(2)
         listener.settimeout(20)
-        success(ctx.adb(label + "-reverse", "reverse", "tcp:7070", "tcp:7070"),
+        success(ctx.adb(label + "-reverse", "reverse", ADB_PORT, ADB_PORT),
                 "Could not arm adb reverse")
         try:
             restart_app(ctx, label)
             return exchange(listener)
         finally:
-            ctx.adb(label + "-remove-reverse", "reverse", "--remove", "tcp:7070")
+            ctx.adb(label + "-remove-reverse", "reverse", "--remove", ADB_PORT)
 
 
 @contextmanager
@@ -533,7 +740,9 @@ def accepted_tablet(listener):
     with peer, peer.makefile("rb") as stream:
         peer.settimeout(20)
         kind, payload = read_record(stream)
-        require(kind == b"H" and payload[:6] == b"TABD\x05\x00", "Expected Android's v5 hello")
+        version = daemon_module().VERSION
+        require(kind == b"H" and payload[:6] == b"TABD" + struct.pack("<H", version),
+                f"Expected Android's v{version} hello")
         yield peer, stream
 
 
@@ -548,7 +757,7 @@ def check_repeated_eof(ctx):
             peer_log = ctx.directory / f"midwrite-peer-{index}.log"
             motion_log = ctx.directory / f"midwrite-motion-{index}.log"
             arm = ctx.directory / "hold-pipe"
-            with ctx.runner.process([PYTHON, "bench/fakeclient.py", "30"], peer_log):
+            with ctx.runner.process(fakeclient_command("30", "2560x1600"), peer_log):
                 wait_stream(ctx, log, offset)
                 arm.touch()
                 try:
@@ -582,20 +791,28 @@ def check_clean_shutdown(ctx):
 
 def check_codecs_dmabuf(ctx):
     for codec in ("h264", "hevc"):
-        with ctx.daemon(codec, "--codec", codec, local=True) as log:
+        with ctx.daemon(codec, "--codec", codec, "--encoder", "vaapi", local=True) as log:
             fakeclient(ctx, f"{codec}-peer")
+            ctx.wait(log, r"tdcap: using VAAPI encoder", timeout=5)
             ctx.wait(log, r"tdcap: format .* modifier 0x[0-9a-f]+", timeout=5)
     return "H.264 and HEVC negotiated DRM modifiers and each delivered a keyframe."
 
 
 def check_cursor(ctx):
-    with ctx.daemon(trace="cursor") as log:
-        wait_stream(ctx, log)
-        ctx.ready("Move the cursor onto the tablet over light and dark content. Inspect transparent edges and click alignment.")
-        ctx.ready("Move the cursor off the tablet so it is hidden. Leave the mouse still.")
-        restart_app(ctx, "hidden-reconnect")
-        ctx.ready("Check the cursor is still hidden after reconnect. Move it back in and out to verify show/hide.")
-    return ctx.judge("Were alpha, hotspot, visibility, and the hidden reconnect all correct?")
+    notes, statuses = [], []
+    for mode in ("overlay", "embedded"):
+        with ctx.daemon(mode, "--cursor", mode, trace="cursor") as log:
+            wait_stream(ctx, log)
+            ctx.ready(f"{mode}: Move the cursor over light and dark content. Inspect transparent edges and click alignment.")
+            ctx.ready("Move the cursor off the tablet so it is hidden. Leave the mouse still.")
+            offset = len(read_log(log))
+            restart_app(ctx, f"{mode}-hidden-reconnect")
+            wait_stream(ctx, log, offset)
+            ctx.ready("Check the cursor is still hidden after reconnect. Move it back in and out to verify show/hide.")
+            status, note = ctx.judge(f"{mode}: Were alpha, hotspot, visibility, and the hidden reconnect correct?")
+        statuses.append(status)
+        notes.append(f"{mode}: {status}" + (f" ({note})" if note else ""))
+    return next(status for status in ("fail", "skip", "pass") if status in statuses), "; ".join(notes)
 
 
 def check_reconnect(ctx):
@@ -607,17 +824,18 @@ def check_reconnect(ctx):
         ctx.wait(log, f"tablet connected: {first[1]}x{first[2]}", same_offset)
         wait_stream(ctx, log, same_offset)
         require("starting " not in read_log(log)[same_offset:], "Same-size reconnect restarted capture")
-        success(ctx.adb("changed-size-stop", "shell", "am", "force-stop", APP), "Could not stop app")
-        new_size = "1920x1080" if first.groups() == ("1280", "720") else "1280x720"
+    # Android advertises its physical panel size, even after adb wm size.
+    with ctx.daemon("changed-size", local=True) as log:
+        size = f"{first[1]}x{first[2]}"
+        new_size = "1920x1080" if size == "1280x720" else "1280x720"
+        fakeclient(ctx, "original-size-peer", size=size)
         offset = len(read_log(log))
         fakeclient(ctx, "changed-size-peer", size=new_size)
         ctx.wait(log, "removing the virtual monitor \\(tablet size changed\\)", offset)
         ctx.wait(log, rf"starting .* --size {new_size} ", offset)
-        offset = len(read_log(log))
-        launch_app(ctx, "restore-app")
-        ctx.wait(log, f"tablet connected: {first[1]}x{first[2]}", offset)
-        wait_stream(ctx, log, offset)
-    return "Tablet reconnected at the same size without restarting capture; a changed-size peer restarted capture and got a keyframe."
+    with ctx.daemon("tablet-recovery") as log:
+        wait_stream(ctx, log)
+    return "Tablet reconnected without restarting capture; a changed-size test peer restarted capture and got a keyframe."
 
 
 def check_idle_stall(ctx):
@@ -692,8 +910,8 @@ def check_reverse(ctx):
         wait_stream(ctx, log)
         tablet_hotplug(ctx, log)
         rules = success(ctx.adb("reverse-list", "reverse", "--list"), "Could not list reverse rules")
-        require(any(line.split()[-2:] == ["tcp:7070", "tcp:7070"] for line in rules.splitlines()),
-                "adb reverse did not restore tcp:7070")
+        require(any(line.split()[-2:] == [ADB_PORT, ADB_PORT] for line in rules.splitlines()),
+                f"adb reverse did not restore {ADB_PORT}")
     return "Reverse rule and stream both returned after USB replug."
 
 
@@ -814,7 +1032,7 @@ def first_keyframe():
 
 def padded_keyframe(body):
     prefix = b"\x00\x00\x00\x01\x0c"  # H.264 filler-data NAL
-    count = MAX_RECORD - len(body) - len(prefix) - 1
+    count = daemon_module().MAX_MSG - len(body) - len(prefix) - 1
     require(count >= 0, "The source keyframe is too large to pad")
     return body + prefix + b"\xff" * count + b"\x80"
 
@@ -832,12 +1050,13 @@ def check_decoder_limit(ctx):
     with ctx.daemon("source-keyframe", local=True):
         frame = first_keyframe()
     padded = padded_keyframe(frame)
+    version, limit = daemon_module().VERSION, daemon_module().MAX_MSG
     since = tablet_time(ctx, "buffer-clock")
 
     def exercise(listener):
         near_ok = False
         with accepted_tablet(listener) as (peer, stream):
-            peer.sendall(config(5, 1280, 720))
+            peer.sendall(config(version, 1280, 720))
             try:
                 peer.sendall(record(b"V", padded))
                 wait_ack(stream, frame[:8])
@@ -845,16 +1064,16 @@ def check_decoder_limit(ctx):
             except OSError as exc:
                 ctx.say(f"No ACK for the near-limit access unit: {exc}")
         with accepted_tablet(listener) as (peer, _stream):
-            peer.sendall(config(5, 1280, 720) + struct.pack("<cI", b"V", MAX_RECORD + 1))
+            peer.sendall(config(version, 1280, 720) + RECORD_HEADER.pack(b"V", limit + 1))
             require(peer.recv(1) == b"", "Android did not close the over-limit connection")
         with accepted_tablet(listener) as (peer, stream):
-            peer.sendall(config(5, 1280, 720) + record(b"V", frame))
+            peer.sendall(config(version, 1280, 720) + record(b"V", frame))
             wait_ack(stream, frame[:8])
         return near_ok
 
     near_ok = serve_tablet(ctx, "buffer-test", exercise)
     evidence = logcat(ctx, "decoder-limit-logcat", since)
-    require(f"bad message length {MAX_RECORD + 1}" in evidence, "Android did not log the oversized record")
+    require(f"bad message length {limit + 1}" in evidence, "Android did not log the oversized record")
     require(near_ok, "No decoder-release ACK for the 8 MiB wire payload; over-limit rejection and recovery passed")
     return "Android decoded an 8 MiB wire payload, rejected 8 MiB + 1, then decoded after reconnecting."
 
@@ -889,30 +1108,90 @@ def check_charger(ctx):
 
 
 def motion_samples(log, start, end):
-    samples = []
+    windows = []
     for line in log.splitlines():
-        match = re.match(r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d,\d{3}", line)
-        if match:
-            stamp = datetime.strptime(match[0], "%Y-%m-%d %H:%M:%S,%f")
-            if start + timedelta(seconds=6) <= stamp <= end:
-                samples.extend(parse_stats(line))
-    return samples
+        _, marker, payload = line.partition(MOTION_WINDOW)
+        if marker:
+            window = json.loads(payload)
+            if start <= window["start"] < window["end"] <= end:
+                windows.append(window)
+    return windows
+
+
+def motion_trial(ctx, backend):
+    with ctx.daemon(backend, "--encoder", backend, trace="motion") as log:
+        wait_stream(ctx, log)
+        expected = "VAAPI" if backend == "vaapi" else backend
+        ctx.wait(log, f"tdcap: using {expected} encoder")
+        start, end = motion(ctx, f"{backend}-motion", MOTION_DURATION_S)
+        windows = motion_samples(read_log(log), start, end)
+    samples = [StatsSample.from_dict(window["stats"]) for window in windows if window["stats"]]
+    measurement = ctx.measurements[backend]
+    measurement.update(benchmark_measurements(samples))
+    measurement.update(workload={"start": start, "end": end}, complete_windows=len(windows),
+                       windows=windows)
+    require(len(windows) >= MIN_MOTION_WINDOWS,
+            f"Expected at least two complete motion stats windows; recorded {len(windows)}")
+    durations = [window["end"] - window["start"] for window in windows]
+    elapsed = sum(durations)
+    measurement["min_window_acks_per_second"] = min(window["ack_count"] / duration
+                                                   for window, duration in zip(windows, durations))
+    names = ("tdcap", "tabdisplayd")
+    measurement["acks_per_second"] = sum(window["ack_count"] for window in windows) / elapsed
+    measurement["cpu_percent_of_one_core"] = {
+        name: 100 * sum(window["cpu_seconds"][name] for window in windows) / elapsed
+        for name in names if all(name in window["cpu_seconds"] for window in windows)
+    }
+    require(len(samples) == len(windows) and all(window["ack_count"] for window in windows),
+            "At least one complete motion window had no frames or decoder-release ACKs.")
+    cpu = measurement["cpu_percent_of_one_core"]
+    require(all(name in cpu for name in names), "Could not measure CPU usage for both host processes.")
+    latency = measurement[ACK_LATENCY]
+    summary = (f"{backend}: {measurement['fps']:.1f} fps, {measurement['acks_per_second']:.1f} ACK/s; "
+               f"{ACK_LATENCY} p50 {latency['p50']:.1f}, p95 {latency['p95']:.1f}, max {latency['max']:.1f}; "
+               f"CPU (one core = 100%): tdcap {cpu['tdcap']:.1f}%, tabdisplayd {cpu['tabdisplayd']:.1f}%.")
+    ctx.say(summary)
+    if backend == "vaapi":
+        require(meets_baseline(measurement) and measurement["min_window_acks_per_second"] >= VAAPI_MIN_ACKS_PER_SECOND,
+                f"VAAPI baseline missed: {VAAPI_BASELINE_FPS:.1f} fps, "
+                f"p50 ≤ {VAAPI_MAX_P50_MS:.1f} ms, p95 ≤ {VAAPI_MAX_P95_MS:.1f} ms, "
+                f"and at least {VAAPI_MIN_ACKS_PER_SECOND:.1f} ACK/s in every window.")
 
 
 def check_motion(ctx):
-    with ctx.daemon() as log:
+    errors = []
+    for backend in ("vaapi", "x264"):
+        ctx.measurements[backend] = {}
+        try:
+            motion_trial(ctx, backend)
+        except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+            ctx.measurements[backend]["error"] = str(exc)
+            errors.append(f"{backend}: {exc}")
+    require(not errors, " ".join(errors))
+    return "VAAPI met the motion baseline; VAAPI and x264 measurements recorded."
+
+
+def check_shm_x264(ctx):
+    with ctx.daemon("shm-x264", "--encoder", "x264") as log:
+        ctx.wait(log, r"tdcap: using x264 encoder")
+        ctx.wait(log, r"tdcap: format .*")
+        ctx.wait(log, r"tdcap: captured [1-9]\d* dropped ")
         wait_stream(ctx, log)
-        start = datetime.now()
-        motion(ctx, "motion", 20)
-        end = datetime.now()
-        samples = motion_samples(read_log(log), start, end)
-    ctx.measurements.update(benchmark_measurements(samples))
-    ctx.measurements["complete_windows"] = len(samples)
-    require(len(samples) >= 2, f"Expected at least two complete motion stats windows; recorded {len(samples)}")
-    summary = ("Worst complete 5 s windows: {fps:.1f} fps, {p50_ms:.1f} ms p50, "
-               "{p95_ms:.1f} ms p95, {max_ms:.1f} ms max.").format(**ctx.measurements)
-    require(meets_baseline(ctx.measurements), summary + " Baseline: 60.0 fps, p50 ≤ 41.0 ms, p95 ≤ 57.0 ms.")
-    return summary
+    return ("Mutter/PipeWire supplied frames to x264 and the tablet acknowledged decoding. "
+            "tdcap's x264 path only accepts shared-memory buffers (MemFd or MemPtr).")
+
+
+def check_forced_x264(ctx):
+    with ctx.daemon("forced-x264", "--encoder", "x264") as log:
+        ctx.wait(log, r"tdcap: using x264 encoder")
+        wait_stream(ctx, log)
+        return ctx.judge("x264 is active and decoder ACKs arrived. Do moving windows display correctly on the tablet?")
+
+
+def check_hevc_refusal(ctx):
+    raise CheckSkipped("Blocked on peer refusal: the current daemon replaces the active tablet instead of "
+                       "rejecting an incompatible HEVC-only peer. Once supported, verify the new peer "
+                       "is rejected and decoder-release ACKs continue from the original tablet.")
 
 
 CAPTURE = "Laptop — capture helper (GNOME and VAAPI)"
@@ -922,20 +1201,23 @@ CHECKS = (
     CheckSpec(1, "repeated-eof", CAPTURE, "Repeated EOF, idle and mid-write", check_repeated_eof),
     CheckSpec(2, "clean-shutdown", CAPTURE, "Clean shutdown without leftover process or node", check_clean_shutdown),
     CheckSpec(3, "codecs-dmabuf", CAPTURE, "H.264 and HEVC encoding and DMA-BUF", check_codecs_dmabuf),
-    CheckSpec(4, "cursor-metadata", CAPTURE, "Cursor alpha, hotspot, visibility, and hidden reconnect", check_cursor),
+    CheckSpec(4, "cursor-metadata", CAPTURE, "Overlay and embedded cursor alpha, hotspot, visibility, and hidden reconnect", check_cursor),
     CheckSpec(5, "reconnect-resize", DAEMON, "Same-size and changed-size reconnect", check_reconnect),
     CheckSpec(6, "idle-and-stalled-write", DAEMON, "Idle connection and stalled-write timeout", check_idle_stall),
     CheckSpec(7, "hotplug-layout", DAEMON, "Monitor hotplug and layout restore", check_hotplug),
     CheckSpec(8, "input-mapping", DAEMON, "Startup and late touch and pen mapping", check_input),
     CheckSpec(9, "adb-reverse-recovery", DAEMON, "ADB reverse after USB unplug and replug", check_reverse),
     CheckSpec(10, "idle-refinement-rc", DAEMON, "VBR and CBR idle refinement", check_refinement),
-    CheckSpec(11, "build-install-together", TABLET, "Build and install daemon and APK together", check_install),
+    CheckSpec(11, "build-install-together", TABLET, "Build and install daemon and APK together (prerequisite; runs first)", check_install),
     CheckSpec(12, "version-mismatch", TABLET, "Both v4/v5 version mismatches", check_versions),
     CheckSpec(13, "pointer-placement", TABLET, "Pointer after resize, surface recreation, and reconnect", check_pointer),
     CheckSpec(14, "tablet-decode-codecs", TABLET, "H.264, HEVC, and low-latency decoding", check_tablet_codecs),
     CheckSpec(15, "decoder-buffer-limit", TABLET, "8 MiB input and over-limit recovery", check_decoder_limit),
     CheckSpec(16, "charger-disconnect-api34", TABLET, "Charger disconnect on API 34", check_charger),
-    CheckSpec(17, "motion-benchmark", "All", "Motion benchmark: 60.0 fps and latency baseline", check_motion),
+    CheckSpec(17, "motion-benchmark", "All", "VAAPI baseline and x264 motion comparison: fps, ACK latency, and CPU", check_motion),
+    CheckSpec(18, "shm-x264", "Encoder and peer compatibility", "Mutter shared-memory capture with x264", check_shm_x264),
+    CheckSpec(19, "forced-x264", "Encoder and peer compatibility", "Forced x264 stream decoded on the tablet", check_forced_x264),
+    CheckSpec(20, "hevc-refusal", "Encoder and peer compatibility", "HEVC-only peer refused without interrupting the existing tablet (blocked)", check_hevc_refusal),
 )
 
 
@@ -953,11 +1235,20 @@ def run_check(ctx):
     except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
         status, detail = "fail", str(exc)
     files = sorted(path for path in ctx.directory.rglob("*") if path.is_file())
+    samples = {"tablet": [], "fakeclient": []}
+    backends = set()
+    for path, peer_type in ctx.daemon_logs.items():
+        if path.is_file():
+            log = read_log(path)
+            samples[peer_type].extend(parse_stats(log, peer_type))
+            backends.update(backend.lower() for backend in re.findall(r"tdcap: using (VAAPI|x264) encoder", log))
+    facts = ctx.facts or {"hostname": None, "gpu": None, "tablet": None, "git_commit": None}
+    identity = {**hardware_identity(facts), "commit": facts["git_commit"], "backend": sorted(backends)}
     return CheckOutcome(
         ctx.spec.number, ctx.spec.id, status, detail, note,
         [str(path.relative_to(ctx.directory.parent)) for path in files if path.name != "hold-pipe"],
-        ctx.screenshots, [sample for path in files if path.suffix == ".log"
-                          for sample in parse_stats(read_log(path))], ctx.measurements,
+        ctx.screenshots, samples["tablet"], samples["fakeclient"], ctx.measurements, identity,
+        tablet=facts["tablet"],
     )
 
 
@@ -1008,6 +1299,16 @@ def list_checks(say):
         say(f"  {spec.number:2}. {spec.id}: {spec.title}")
 
 
+def summarize(report, requested, say):
+    statuses = {item.id: item.status for item in report.outcomes}
+    selected = [statuses.get(spec.id) for spec in requested]
+    remaining = sum(statuses.get(spec.id) != "pass" for spec in CHECKS)
+    say(f"Selected checks: {selected.count('pass')} passed, {selected.count('fail')} failed, "
+        f"{selected.count('skip')} skipped, {selected.count(None)} incomplete. "
+        f"{remaining} of {len(CHECKS)} checks remain without a pass.")
+    return "fail" in selected
+
+
 def main(argv=None, runner=None, ask=input, say=print):
     args = parse_args(argv)
     if args.list:
@@ -1016,6 +1317,7 @@ def main(argv=None, runner=None, ask=input, say=print):
     runner = runner or Runner()
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     output = args.resume or args.output or Path(f"hwcheck-results-{stamp}.json")
+    report, requested = None, []
     try:
         if args.resume:
             report = RunReport.load(output)
@@ -1026,43 +1328,61 @@ def main(argv=None, runner=None, ask=input, say=print):
                 raise ValueError(f"{output} already exists; use --resume to continue")
             artifacts = args.artifacts_dir or Path(f"hwcheck-artifacts-{stamp}")
             report = RunReport({}, str(artifacts.resolve()))
+        serial = select_serial(runner, args.serial or os.environ.get("ADB_SERIAL"))
+        facts = machine_facts(runner, serial)
+        if args.resume:
+            validate_resume(report.machine_facts, facts)
+        else:
+            report.machine_facts = facts
+        requested = requested_checks(args.only, args.first or 1)
         selected = selected_checks(args.only, args.first or 1, report.outcomes)
         if not selected:
             say("No pending checks selected.")
-            return 0
-        serial = select_serial(runner, args.serial or os.environ.get("ADB_SERIAL"))
-        facts = machine_facts(runner, serial)
-        if not report.machine:
-            report.machine = facts
-        else:
-            previous = report.machine.get("resume_facts")
-            if facts != (previous[-1] if previous else report.machine):
-                report.machine.setdefault("resume_facts", []).append(facts)
+            return int(summarize(report, requested, say))
+        prerequisite = next((spec for spec in CHECKS if spec.id == "build-install-together"), None)
+        if prerequisite:
+            selected = [prerequisite, *(spec for spec in selected if spec != prerequisite)]
         root = Path(report.artifacts_dir)
         root.mkdir(parents=True, exist_ok=True)
         report.save(output)
-        with paused_service(runner, say):
+        say("Warning: this run stops tabdisplay.service, replaces the installed APK, "
+            "and temporarily changes tablet display settings.")
+
+        def restore_error(message):
+            say(message)
+            report.service_restore_errors.append(message)
+            report.save(output)
+
+        prerequisite_failed = False
+        with paused_service(runner, say, restore_error):
             for spec in selected:
                 say(f"\n{spec.number}. {spec.title}")
                 directory = Path(tempfile.mkdtemp(prefix=f"{spec.number:02}-{spec.id}-", dir=root))
-                ctx = CheckSession(spec, directory, serial, runner, ask, say)
+                ctx = CheckSession(spec, directory, serial, runner, ask, say, facts)
                 outcome = run_check(ctx)
-                report.outcomes = [item for item in report.outcomes if item.number != spec.number]
-                report.outcomes.append(outcome)
-                report.outcomes.sort(key=lambda item: item.number)
+                report.record(outcome)
                 report.save(output)
                 say(f"[{outcome.status.upper()}] {outcome.detail}")
+                if spec == prerequisite and outcome.status != "pass":
+                    say("Remaining checks did not run because the build/install prerequisite did not pass.")
+                    prerequisite_failed = True
+                    break
     except (QuitRun, KeyboardInterrupt, EOFError):
+        if report is not None:
+            summarize(report, requested, say)
         say(f"Stopped. Resume with: {resume_command(output, args)}")
         return 130
     except (OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired) as exc:
         say(f"Cannot run hardware checks: {exc}")
         return 1
+    selected_failed = summarize(report, requested, say)
     say(f"Results: {output}\nArtifacts: {report.artifacts_dir}")
-    return int(any(item.status == "fail" for item in report.outcomes))
+    return int(selected_failed or prerequisite_failed)
 
 
 if __name__ == "__main__":
     if sys.argv[1:2] == ["_trace_daemon"]:
         raise SystemExit(trace_daemon(sys.argv[2], Path(sys.argv[3])))
+    if sys.argv[1:2] == ["_trace_motion"]:
+        raise SystemExit(trace_motion())
     raise SystemExit(main())

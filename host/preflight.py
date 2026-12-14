@@ -21,6 +21,13 @@ class Status(str, Enum):
     FAIL = "FAIL"
 
 
+class XDisplay(Enum):
+    UNREACHABLE = "Could not open DISPLAY."
+    NOT_XWAYLAND = "The X server does not advertise the XWAYLAND extension."
+    NO_XFIXES = "The Xwayland display does not advertise XFixes."
+    READY = "Opened the Xwayland display and confirmed XFixes."
+
+
 @dataclass(frozen=True)
 class CheckResult:
     name: str
@@ -74,6 +81,43 @@ class SystemProbe:
             return False
         return True
 
+    @staticmethod
+    def x_display(display: str) -> XDisplay:
+        try:
+            x11 = ctypes.CDLL("libX11.so.6")
+        except OSError:
+            return XDisplay.UNREACHABLE
+        x11.XOpenDisplay.argtypes = (ctypes.c_char_p,)
+        x11.XOpenDisplay.restype = ctypes.c_void_p
+        x11.XCloseDisplay.argtypes = (ctypes.c_void_p,)
+        int_pointer = ctypes.POINTER(ctypes.c_int)
+        x11.XQueryExtension.argtypes = (ctypes.c_void_p, ctypes.c_char_p, int_pointer, int_pointer, int_pointer)
+        connection = x11.XOpenDisplay(os.fsencode(display))
+        if not connection:
+            return XDisplay.UNREACHABLE
+        try:
+            outputs = [ctypes.byref(ctypes.c_int()) for _ in range(3)]
+            if not x11.XQueryExtension(connection, b"XWAYLAND", *outputs):
+                return XDisplay.NOT_XWAYLAND
+            if not x11.XQueryExtension(connection, b"XFIXES", *outputs):
+                return XDisplay.NO_XFIXES
+            return XDisplay.READY
+        finally:
+            x11.XCloseDisplay(connection)
+
+    def avcodec_has_encoder(self, name: str) -> bool:
+        libdir = self.run_cmd("pkg-config", "--variable=libdir", "libavcodec")
+        path = Path(libdir.stdout.strip())
+        if libdir.returncode or not path.is_absolute():
+            return False
+        try:
+            lookup = ctypes.CDLL(str(path / "libavcodec.so")).avcodec_find_encoder_by_name
+        except (OSError, AttributeError):
+            return False
+        lookup.argtypes = (ctypes.c_char_p,)
+        lookup.restype = ctypes.c_void_p
+        return bool(lookup(name.encode("ascii")))
+
 
 APT_INSTALL = (
     "sudo apt-get install -y build-essential pkg-config adb python3-gi "
@@ -85,6 +129,7 @@ BUILD_LIBRARIES = ("libpipewire-0.3", "libavcodec", "libavfilter", "libavutil", 
 X11_LIBRARIES = ("libX11.so.6", "libXfixes.so.3")
 RENDER_NODES = "/dev/dri/renderD*"
 DEFAULT_RENDER_NODE = "/dev/dri/renderD128"
+MUTTER_SCREENCAST = "org.gnome.Mutter.ScreenCast"
 USB_DEBUGGING = "Plug in the tablet, enable USB debugging, and accept the authorization prompt."
 
 
@@ -95,33 +140,52 @@ def check_desktop(probe: SystemProbe) -> CheckResult:
     if session != "wayland":
         return CheckResult(name, Status.FAIL, f"Wayland session not detected ({session or 'unset'}).", hint)
     desktop = ":".join(probe.env(key) or "" for key in ("XDG_CURRENT_DESKTOP", "DESKTOP_SESSION"))
-    if "gnome" in re.split(r"[^a-z0-9]+", desktop.lower()):
-        return CheckResult(name, Status.PASS, "GNOME on Wayland detected.")
-    return CheckResult(name, Status.WARN, "Wayland detected, but tabdisplay requires GNOME Shell.", hint)
+    if not probe.which("gdbus"):
+        return CheckResult(name, Status.WARN, "Wayland session hints are unverified; gdbus is not available.",
+                           "Install libglib2.0-bin to check for Mutter ScreenCast on the session bus.")
+    result = probe.run_cmd("gdbus", "call", "--session", "--dest", "org.freedesktop.DBus",
+                           "--object-path", "/org/freedesktop/DBus",
+                           "--method", "org.freedesktop.DBus.NameHasOwner", MUTTER_SCREENCAST)
+    if result.returncode == 0 and result.stdout.strip() == "(true,)":
+        return CheckResult(name, Status.PASS, "Wayland session with a Mutter ScreenCast owner on the session bus.")
+    status = Status.FAIL if "gnome" in re.split(r"[^a-z0-9]+", desktop.lower()) else Status.WARN
+    detail = ("Wayland desktop hints are unverified; found no Mutter ScreenCast owner on the session bus."
+              if result.returncode == 0 else
+              "Wayland desktop hints are unverified; could not query the session bus for Mutter ScreenCast.")
+    return CheckResult(name, status, detail, hint)
 
 
 def check_xwayland(probe: SystemProbe) -> CheckResult:
     name = "Xwayland"
-    if probe.env("DISPLAY") or probe.which("Xwayland"):
-        return CheckResult(name, Status.PASS, "DISPLAY or the Xwayland binary is available.")
-    return CheckResult(name, Status.WARN, "No DISPLAY or Xwayland binary found.",
-                       "Enable Xwayland for cursor scrubbing.")
+    hint = "Cursor scrubbing requires a reachable Xwayland session with XFixes."
+    display = probe.env("DISPLAY")
+    if not display:
+        return CheckResult(name, Status.WARN, "DISPLAY is unset; Xwayland was not verified.", hint)
+    observed = probe.x_display(display)
+    if observed is XDisplay.READY and probe.library_available("libXfixes.so.3"):
+        return CheckResult(name, Status.PASS, observed.value)
+    detail = observed.value if observed is not XDisplay.READY else "The XFixes client library is unavailable."
+    return CheckResult(name, Status.WARN, detail, hint)
 
 
 def check_pipewire(probe: SystemProbe) -> CheckResult:
     name = "PipeWire"
-    if probe.which("pw-cli"):
-        if probe.run_cmd("pw-cli", "info", "0").returncode == 0:
-            return CheckResult(name, Status.PASS, "PipeWire responded to pw-cli.")
-    else:
-        runtime = probe.env("XDG_RUNTIME_DIR")
-        if runtime and probe.socket_reachable(Path(runtime) / "pipewire-0"):
-            return CheckResult(name, Status.PASS, "The PipeWire session socket is reachable.")
-        if (probe.which("systemctl")
-                and probe.run_cmd("systemctl", "--user", "is-active", "pipewire").returncode == 0):
-            return CheckResult(name, Status.PASS, "The PipeWire user service is active.")
-    return CheckResult(name, Status.FAIL, "Could not reach PipeWire in this session.",
-                       "Install and start PipeWire in the desktop session, then rerun preflight.")
+    service = (probe.run_cmd("systemctl", "--user", "is-active", "pipewire")
+               if probe.which("systemctl") else None)
+    state = service.stdout.strip() if service else ""
+    known_states = {"active", "inactive", "failed", "activating", "deactivating", "reloading", "maintenance"}
+    service_detail = f"User service state: {state if state in known_states else 'unverified'}."
+    has_client = probe.which("pw-cli")
+    if has_client and probe.run_cmd("pw-cli", "info", "0").returncode == 0:
+        return CheckResult(name, Status.PASS, f"PipeWire responded to pw-cli. {service_detail}")
+    detail = "pw-cli could not reach the PipeWire session." if has_client else "pw-cli not found; protocol unverified."
+    runtime = probe.env("XDG_RUNTIME_DIR")
+    reachable_socket = not has_client and runtime and probe.socket_reachable(Path(runtime) / "pipewire-0")
+    if reachable_socket:
+        detail += " The session socket is reachable."
+    status = Status.WARN if state == "active" or reachable_socket else Status.FAIL
+    return CheckResult(name, status, f"{detail} {service_detail}",
+                       "Run pw-cli info 0 in the desktop session to verify the connection.")
 
 
 def vaapi_codecs(output: str) -> list[str]:
@@ -140,26 +204,26 @@ def check_encoder(probe: SystemProbe) -> CheckResult:
     elif not probe.which("vainfo"):
         unavailable = "vainfo not found; VAAPI encode unverified."
     else:
-        unavailable = "No VAAPI H.264 or HEVC encode support detected on the render nodes."
+        unavailable = f"No VAAPI H.264 or HEVC encode advertised on {DEFAULT_RENDER_NODE}."
         for node in sorted(nodes, key=lambda node: node != DEFAULT_RENDER_NODE):
             info = probe.run_cmd("vainfo", "--display", "drm", "--device", node)
             codecs = vaapi_codecs(info.stdout) if info.returncode == 0 else []
             if codecs:
-                detail = f"VAAPI {' and '.join(codecs)} encode on {node}."
+                detail = f"VAAPI {' and '.join(codecs)} encode advertised by vainfo on {node} (live encode not run)."
                 if node != DEFAULT_RENDER_NODE:
-                    return CheckResult(name, Status.WARN, detail,
-                                       f"tdcap uses {DEFAULT_RENDER_NODE}, where encode support was not detected.")
-                hint = "The daemon defaults to H.264; select --codec hevc for HEVC." if "H.264" not in codecs else ""
-                return CheckResult(name, Status.PASS, detail, hint)
-    if probe.which("ffmpeg"):
-        result = probe.run_cmd("ffmpeg", "-hide_banner", "-encoders")
-        if result.returncode == 0:
-            encoders = re.findall(r"^\s*V\S{5}\s+(libx26[45])\s", result.stdout, re.MULTILINE)
-            if encoders:
-                return CheckResult(name, Status.WARN, f"{unavailable} FFmpeg lists {', '.join(encoders)}.",
-                                   "VAAPI is recommended for 60 fps. Software encoding needs a compatible tdcap build.")
-    return CheckResult(name, Status.FAIL, f"{unavailable} No FFmpeg libx264 or libx265 encoder detected.",
-                       "Install vainfo and a VAAPI driver with encode support, or FFmpeg with a software encoder.")
+                    unavailable = f"{detail} tdcap uses {DEFAULT_RENDER_NODE}."
+                    break
+                if "H.264" in codecs:
+                    return CheckResult(name, Status.PASS, detail)
+                fallback = ("tdcap can fall back to libx264 for H.264." if probe.avcodec_has_encoder("libx264")
+                            else "Default H.264 needs VAAPI H.264 or libavcodec with libx264.")
+                return CheckResult(name, Status.WARN, detail, f"Select --codec hevc for HEVC. {fallback}")
+    if probe.avcodec_has_encoder("libx264"):
+        return CheckResult(name, Status.WARN, f"{unavailable} libavcodec provides libx264.",
+                           "tdcap can fall back to H.264 software encoding with higher CPU use. "
+                           "HEVC needs VAAPI, which is also recommended for 60 fps.")
+    return CheckResult(name, Status.FAIL, f"{unavailable} libx264 was not found in tdcap's libavcodec.",
+                       "Install vainfo and a VAAPI encode driver, or libavcodec with libx264 for H.264.")
 
 
 def check_adb(probe: SystemProbe) -> CheckResult:
@@ -170,11 +234,20 @@ def check_adb(probe: SystemProbe) -> CheckResult:
     if devices.returncode != 0:
         return CheckResult(name, Status.WARN, "adb installed, but adb devices failed.",
                            "Run adb devices to diagnose the connection. " + USB_DEBUGGING)
-    states = [fields[1] for line in devices.stdout.splitlines()
-              if len(fields := line.split()) >= 2 and not line.startswith(("List of devices", "*"))]
-    if "device" in states:
+    rows = {fields[0]: fields[1] for line in devices.stdout.splitlines()
+            if "\t" in line and len(fields := line.split()) >= 2}
+    selected = probe.env("ADB_SERIAL")
+    if selected:
+        if rows.get(selected) == "device":
+            return CheckResult(name, Status.PASS, "ADB_SERIAL selects an authorized device.")
+        return CheckResult(name, Status.WARN, "ADB_SERIAL does not select an authorized device.",
+                           "Set ADB_SERIAL to an authorized serial from adb devices, or unset it. " + USB_DEBUGGING)
+    if len(rows) > 1:
+        return CheckResult(name, Status.WARN, "adb sees multiple devices.",
+                           "Set ADB_SERIAL to the tablet's authorized serial before running ./install.sh.")
+    if "device" in rows.values():
         return CheckResult(name, Status.PASS, "adb is installed and an authorized device is connected.")
-    if "unauthorized" in states:
+    if "unauthorized" in rows.values():
         return CheckResult(name, Status.WARN, "adb sees an unauthorized device.", USB_DEBUGGING)
     return CheckResult(name, Status.WARN, "adb is installed; no authorized device is connected.", USB_DEBUGGING)
 

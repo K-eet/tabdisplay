@@ -3,11 +3,11 @@ import struct
 import subprocess
 import unittest
 from contextlib import nullcontext
-from datetime import datetime
 from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest.mock import Mock, patch
+from types import SimpleNamespace
+from unittest.mock import Mock, call, patch
 
 from bench import hwcheck as hw
 
@@ -28,15 +28,22 @@ class FakeRunner:
 
 
 class CheckRegistryTest(unittest.TestCase):
-    def test_all_17_checks_are_registered_in_order(self):
-        self.assertEqual([check.number for check in hw.CHECKS], list(range(1, 18)))
+    def test_all_20_checks_are_registered_in_order(self):
+        self.assertEqual([check.number for check in hw.CHECKS], list(range(1, 21)))
         self.assertEqual([check.id for check in hw.CHECKS], [
             "repeated-eof", "clean-shutdown", "codecs-dmabuf", "cursor-metadata",
             "reconnect-resize", "idle-and-stalled-write", "hotplug-layout",
             "input-mapping", "adb-reverse-recovery", "idle-refinement-rc",
             "build-install-together", "version-mismatch", "pointer-placement",
             "tablet-decode-codecs", "decoder-buffer-limit", "charger-disconnect-api34",
-            "motion-benchmark",
+            "motion-benchmark", "shm-x264", "forced-x264", "hevc-refusal",
+        ])
+        self.assertEqual([spec.run for spec in hw.CHECKS], [
+            hw.check_repeated_eof, hw.check_clean_shutdown, hw.check_codecs_dmabuf, hw.check_cursor,
+            hw.check_reconnect, hw.check_idle_stall, hw.check_hotplug, hw.check_input, hw.check_reverse,
+            hw.check_refinement, hw.check_install, hw.check_versions, hw.check_pointer, hw.check_tablet_codecs,
+            hw.check_decoder_limit, hw.check_charger, hw.check_motion, hw.check_shm_x264,
+            hw.check_forced_x264, hw.check_hevc_refusal,
         ])
 
     def test_number_selection_and_resume_ignore_completed_but_keep_skips(self):
@@ -44,12 +51,12 @@ class CheckRegistryTest(unittest.TestCase):
         history = [hw.CheckOutcome(3, "codecs-dmabuf", "pass"),
                    hw.CheckOutcome(9, "adb-reverse-recovery", "skip"),
                    hw.CheckOutcome(17, "motion-benchmark", "fail")]
-        self.assertEqual([item.number for item in hw.selected_checks(args.only, args.first, history)], [9])
+        self.assertEqual([item.number for item in hw.selected_checks(args.only, args.first, history)], [9, 17])
         self.assertEqual(hw.selected_checks({1}, 2, []), [])
         self.assertEqual(args.resume, Path("record.json"))
 
     def test_invalid_check_number(self):
-        for value in ("0", "1,18", "not-a-number", "1,"):
+        for value in ("0", "1,21", "not-a-number", "1,"):
             with self.subTest(value=value):
                 with self.assertRaises(hw.argparse.ArgumentTypeError):
                     hw.check_numbers(value)
@@ -58,13 +65,20 @@ class CheckRegistryTest(unittest.TestCase):
         printed = []
         runner = FakeRunner()
         self.assertEqual(hw.main(["--list"], runner=runner, say=printed.append), 0)
-        self.assertEqual(len(printed), 21)
+        self.assertEqual(len(printed), 25)
         self.assertIn("  1. repeated-eof:", printed[1])
-        self.assertIn(" 17. motion-benchmark:", printed[-1])
+        self.assertTrue(any(" 17. motion-benchmark:" in line for line in printed))
+        self.assertIn(" 20. hevc-refusal:", printed[-1])
         self.assertEqual(runner.commands, [])
 
 
 class StatsTest(unittest.TestCase):
+    @staticmethod
+    def window(start, end, frames=True):
+        return {"start": start, "end": end, "ack_count": 300 if frames else 0,
+                "cpu_seconds": {"tdcap": 7.5, "tabdisplayd": 1.0},
+                "stats": hw.parse_stats(STAT)[0].to_dict() if frames else None}
+
     def test_parse_real_log_prefix_and_optional_in_flight_suffix(self):
         log = f"2026-11-25 12:00:00,417 INFO  {STAT} | in flight 1\nnot a stats line\n{STAT}\n"
         self.assertEqual(hw.parse_stats(log), [
@@ -77,10 +91,20 @@ class StatsTest(unittest.TestCase):
             self.assertEqual(hw.parse_stats(text), [], text)
 
     def test_motion_only_compares_full_windows_from_during_the_load(self):
-        log = "\n".join(f"2026-11-25 12:00:{second:02},100 INFO {STAT}" for second in (0, 5, 10, 15, 20))
-        samples = hw.motion_samples(log, datetime(2026, 11, 25, 12), datetime(2026, 11, 25, 12, 0, 16))
-        self.assertEqual(samples, hw.parse_stats(STAT) * 2)
-        self.assertEqual(hw.motion_samples("", datetime.min, datetime.max), [])
+        windows = [self.window(100, 105), self.window(105, 110),
+                   self.window(110, 115, frames=False), self.window(115, 120)]
+        log = "\n".join(f"INFO {hw.MOTION_WINDOW}{json.dumps(window)}" for window in windows)
+        self.assertEqual(hw.motion_samples(log, 104.75, 119.25), windows[1:3])
+        self.assertEqual(hw.motion_samples("", 0, 10), [])
+
+    def test_motion_reads_workload_boundaries_and_rejects_missing_ticks(self):
+        ctx = Mock(spec=hw.CheckSession)
+        ctx.command.return_value = subprocess.CompletedProcess([], 0, b"hwcheck: workload 405.3 425.1\n", b"")
+        self.assertEqual(hw.motion(ctx, "motion", 20), (405.3, 425.1))
+        self.assertEqual(ctx.command.call_args.args[-3:], ("_trace_motion", "meta", "20"))
+        ctx.command.return_value = subprocess.CompletedProcess([], 0, b"monitor: Meta-0", b"")
+        with self.assertRaisesRegex(OSError, "did not render"):
+            hw.motion(ctx, "motion", 20)
 
     def test_baseline_uses_lowest_fps_and_highest_latencies_in_full_windows(self):
         reference, = hw.parse_stats(STAT)
@@ -90,23 +114,69 @@ class StatsTest(unittest.TestCase):
                 samples = [reference, *hw.parse_stats(STAT.replace(field, bad))]
                 self.assertFalse(hw.meets_baseline(hw.benchmark_measurements(samples)))
         self.assertFalse(hw.meets_baseline(hw.benchmark_measurements([])))
-        self.assertEqual(hw.benchmark_measurements([reference])["max_ms"], 62.1)
+        self.assertEqual(hw.benchmark_measurements([reference])[hw.ACK_LATENCY]["max"], 62.1)
 
     def test_motion_check_requires_two_complete_windows(self):
-        reference, = hw.parse_stats(STAT)
         for count in (0, 1, 2):
-            with self.subTest(count=count), patch.object(hw, "motion") as motion, patch.object(hw, "read_log"), \
-                    patch.object(hw, "motion_samples", return_value=[reference] * count):
+            windows = [self.window(i, i + 5) for i in (5, 10)][:count]
+            with self.subTest(count=count), patch.object(hw, "motion", return_value=(1, 20)) as motion, \
+                    patch.object(hw, "read_log"), patch.object(hw, "motion_samples", return_value=windows):
                 ctx = Mock(spec=hw.CheckSession)
                 ctx.daemon.return_value = nullcontext(Path("daemon.log"))
                 ctx.measurements = {}
+                ctx.say = Mock()
                 if count < 2:
                     with self.assertRaisesRegex(OSError, f"at least two .* recorded {count}"):
                         hw.check_motion(ctx)
                 else:
-                    self.assertIn("60.0 fps", hw.check_motion(ctx))
-                motion.assert_called_once_with(ctx, "motion", 20)
-                self.assertEqual(ctx.measurements["complete_windows"], count)
+                    self.assertIn("VAAPI met", hw.check_motion(ctx))
+                    self.assertIn("60.0 fps", ctx.say.call_args.args[0])
+                    self.assertIn(hw.ACK_LATENCY, ctx.say.call_args.args[0])
+                    self.assertEqual(ctx.measurements["x264"]["acks_per_second"], 60)
+                    self.assertEqual(ctx.measurements["vaapi"]["cpu_percent_of_one_core"],
+                                     {"tdcap": 150, "tabdisplayd": 20})
+                self.assertEqual(motion.call_args_list, [call(ctx, "vaapi-motion", 20), call(ctx, "x264-motion", 20)])
+                self.assertEqual(ctx.daemon.call_args_list, [
+                    call("vaapi", "--encoder", "vaapi", trace="motion"),
+                    call("x264", "--encoder", "x264", trace="motion")])
+                self.assertEqual(ctx.measurements["vaapi"]["complete_windows"], count)
+
+    def test_motion_checks_zero_ack_windows_but_only_applies_vaapi_baseline_to_vaapi(self):
+        slow = self.window(5, 10)
+        slow["stats"]["fps"] = 30
+        quiet = self.window(10, 15, frames=False)
+        low_acks = {**self.window(10, 15), "ack_count": 100}
+        ctx = Mock(spec=hw.CheckSession)
+        ctx.measurements = {"vaapi": {}, "x264": {}}
+        ctx.daemon.return_value = nullcontext(Path("daemon.log"))
+        ctx.say = Mock()
+        with patch.object(hw, "motion", return_value=(1, 20)), patch.object(hw, "read_log"), \
+                patch.object(hw, "motion_samples", side_effect=[
+                    [slow, slow], [slow, slow], [slow, quiet], [self.window(5, 10), low_acks],
+                ]):
+            with self.assertRaisesRegex(OSError, "VAAPI baseline"):
+                hw.motion_trial(ctx, "vaapi")
+            hw.motion_trial(ctx, "x264")
+            with self.assertRaisesRegex(OSError, "no frames or decoder-release ACKs"):
+                hw.motion_trial(ctx, "x264")
+            with self.assertRaisesRegex(OSError, "ACK/s in every window"):
+                hw.motion_trial(ctx, "vaapi")
+
+    def test_motion_trace_uses_daemon_ack_counters_even_when_no_stats_line_is_emitted(self):
+        daemon = hw.daemon_module()
+        td = SimpleNamespace(Stats=daemon.Stats, Capture=daemon.Capture, log=Mock())
+        hw.trace_motion_stats(td)
+        stats = td.Stats()
+        stats.frames = 2
+        stats.latency = [20000, 30000]
+        self.assertIsNotNone(stats.report())
+        windows = hw.motion_samples("".join(td.log.info.call_args.args[1:]), 0, float("inf"))
+        self.assertEqual(windows[0]["ack_count"], 2)
+        self.assertEqual(windows[0]["stats"][hw.ACK_LATENCY]["p50"], 30.0)
+        self.assertIsNone(stats.report())
+        windows = hw.motion_samples("".join(td.log.info.call_args.args[1:]), 0, float("inf"))
+        self.assertEqual(windows[0]["ack_count"], 0)
+        self.assertIsNone(windows[0]["stats"])
 
 
 class ReportTest(unittest.TestCase):
@@ -115,12 +185,12 @@ class ReportTest(unittest.TestCase):
             path = Path(root) / "results.json"
             sample, = hw.parse_stats(STAT)
             report = hw.RunReport({"os": "Ubuntu"}, "./artifacts", [
-                hw.CheckOutcome(17, "motion-benchmark", "pass", stats=[sample],
+                hw.CheckOutcome(17, "motion-benchmark", "pass", tablet_stats=[sample],
                                 screenshots=["resize.png"], measurements={"fps": 60.0})
             ])
             report.save(path)
             self.assertEqual(hw.RunReport.load(path), report)
-            self.assertEqual(json.loads(path.read_text())["outcomes"][0]["stats"][0]["p50_ms"], 39.6)
+            self.assertEqual(json.loads(path.read_text())["outcomes"][0]["tablet_stats"][0][hw.ACK_LATENCY]["p50"], 39.6)
             report.outcomes = []
             report.save(path)
             self.assertEqual(hw.RunReport.load(path), report)
@@ -132,7 +202,7 @@ class ReportTest(unittest.TestCase):
             report = hw.RunReport({}, root)
             report.save(path)
             original = path.read_text()
-            report.machine["not-serializable"] = object()
+            report.machine_facts["not-serializable"] = object()
             with self.assertRaises(TypeError):
                 report.save(path)
             self.assertEqual(path.read_text(), original)
@@ -140,7 +210,9 @@ class ReportTest(unittest.TestCase):
 
     def test_cli_saves_a_check_before_quit_and_resumes_in_same_report(self):
         def first(ctx):
-            (ctx.directory / "daemon.log").write_text(STAT)
+            path = ctx.directory / "daemon.log"
+            path.write_text(STAT)
+            ctx.daemon_logs[path] = "tablet"
             return "first passed"
 
         def second(ctx):
@@ -161,7 +233,7 @@ class ReportTest(unittest.TestCase):
             self.assertEqual(status, 0)
             saved = hw.RunReport.load(output)
             self.assertEqual([item.id for item in saved.outcomes], ["first", "second"])
-            self.assertEqual(saved.outcomes[0].stats, hw.parse_stats(STAT))
+            self.assertEqual(saved.outcomes[0].tablet_stats, hw.parse_stats(STAT))
             self.assertEqual(saved.outcomes[1].note, "looks good")
             self.assertIn("Results:", printed[-1])
 
@@ -178,6 +250,112 @@ class ReportTest(unittest.TestCase):
             result = hw.run_check(ctx)
             self.assertEqual((result.status, result.detail), ("fail", "probe failed"))
 
+    def test_failed_and_skipped_checks_can_be_retried_without_losing_attempts(self):
+        for initial in ("fail", "skip"):
+            with self.subTest(initial=initial), TemporaryDirectory() as root:
+                handler = Mock(side_effect=[(initial, "first attempt"), "passed on retry"])
+                spec = hw.CheckSpec(1, "probe", "test", "probe", handler)
+                output = Path(root) / "results.json"
+                printed = []
+                start = ["--output", str(output), "--artifacts-dir", root, "--serial", "tablet"]
+                with patch.object(hw, "CHECKS", (spec,)):
+                    self.assertEqual(hw.main(start, FakeRunner(), say=printed.append), int(initial == "fail"))
+                    self.assertTrue(any(f"{int(initial == 'fail')} failed" in line for line in printed))
+                    resumed = ["--resume", str(output), "--only", "1", "--serial", "tablet"]
+                    self.assertEqual(hw.main(resumed, FakeRunner(), say=printed.append), 0)
+                    self.assertEqual(hw.main(resumed, FakeRunner(), say=printed.append), 0)
+                self.assertEqual(handler.call_count, 2)
+                report = hw.RunReport.load(output)
+                result, = report.outcomes
+                self.assertEqual(result.status, "pass")
+                self.assertEqual([attempt["status"] for attempt in result.attempts], [initial, "pass"])
+                identity = result.attempts[0]["identity"]
+                self.assertEqual(set(identity), {"host", "gpu", "commit", "tablet_serial", "backend"})
+                self.assertEqual(identity["tablet_serial"], "tablet")
+
+    def test_resume_rejects_different_host_gpu_or_tablet_before_running_checks(self):
+        with TemporaryDirectory() as root:
+            path = Path(root) / "results.json"
+            runner = FakeRunner({("adb", "devices"): (0, b"original\tdevice\n")})
+            baseline = hw.machine_facts(runner, "original")
+            hw.RunReport(baseline, root).save(path)
+            original = path.read_bytes()
+            for key, changed in (("hostname", "other"), ("gpu", {"different": True}),
+                                 ("tablet", {"serial": "other"})):
+                with self.subTest(key=key), patch.object(hw, "machine_facts", return_value={**baseline, key: changed}):
+                    printed = []
+                    self.assertEqual(hw.main(["--resume", str(path), "--only", "1"], runner, say=printed.append), 1)
+                    self.assertIn("different hardware", printed[-1])
+                    self.assertEqual(path.read_bytes(), original)
+            self.assertNotIn(("systemctl", "--user", "is-active", "tabdisplay.service"), runner.commands)
+
+    def test_prerequisite_runs_before_filtered_check_and_prevents_checks_on_failure(self):
+        for prerequisite_status in ("pass", "fail"):
+            with self.subTest(status=prerequisite_status), TemporaryDirectory() as root:
+                called, printed = [], []
+
+                def capture(ctx):
+                    called.append("capture")
+                    return "capture passed"
+
+                def install(ctx):
+                    self.assertTrue(any("replaces the installed APK" in line for line in printed))
+                    called.append("install")
+                    return prerequisite_status, ""
+
+                specs = (hw.CheckSpec(1, "capture", "test", "capture", capture),
+                         hw.CheckSpec(2, "build-install-together", "test", "install", install))
+                args = ["--output", str(Path(root) / "report.json"), "--artifacts-dir", root, "--only", "1"]
+                with patch.object(hw, "CHECKS", specs):
+                    self.assertEqual(hw.main(args, FakeRunner(), say=printed.append), int(prerequisite_status == "fail"))
+                self.assertEqual(called, ["install", "capture"] if prerequisite_status == "pass" else ["install"])
+
+    def test_service_restore_error_is_saved(self):
+        with TemporaryDirectory() as root:
+            path = Path(root) / "report.json"
+            spec = hw.CheckSpec(1, "probe", "test", "probe", lambda _ctx: "yes")
+            runner = FakeRunner({("systemctl", "--user", "is-active", "tabdisplay.service"): (0, b"active"),
+                                 ("systemctl", "--user", "stop", "tabdisplay.service"): (0, b"")})
+            with patch.object(hw, "CHECKS", (spec,)):
+                self.assertEqual(hw.main(["--output", str(path), "--artifacts-dir", root],
+                                         runner, say=lambda _: None), 0)
+            error, = hw.RunReport.load(path).service_restore_errors
+            self.assertIn("Could not restart tabdisplay.service", error)
+
+    def test_samples_are_classified_by_daemon_peer_not_log_text(self):
+        with TemporaryDirectory() as root:
+            runner = Mock()
+
+            def daemon_process(_args, path):
+                path.write_text("tdcap: using x264 encoder (H.264)\n" + STAT)
+                return nullcontext(Mock(returncode=0))
+
+            runner.process.side_effect = daemon_process
+
+            def exercise(ctx):
+                with ctx.daemon("tablet"):
+                    pass
+                with ctx.daemon("fake", local=True):
+                    pass
+                (ctx.directory / "unrelated.log").write_text(STAT)
+                return "yes"
+
+            spec = hw.CheckSpec(1, "probe", "test", "probe", exercise)
+            ctx = hw.CheckSession(spec, Path(root), "tablet", runner, None, None)
+            with patch.object(ctx, "wait"):
+                outcome = hw.run_check(ctx)
+            command_ports = [args[args.index("--port") + 1] for args, _ in
+                             (item.args for item in runner.process.call_args_list)]
+            self.assertEqual(command_ports, [str(hw.PORT), str(hw.SYNTHETIC_PORT)])
+            self.assertNotEqual(hw.PORT, hw.SYNTHETIC_PORT)
+            self.assertEqual(hw.fakeclient_command("5", "1280x720")[-1], str(hw.SYNTHETIC_PORT))
+            self.assertEqual(outcome.tablet_stats, hw.parse_stats(STAT))
+            self.assertEqual(outcome.synthetic_stats, hw.parse_stats(STAT, "fakeclient"))
+            self.assertIn(hw.ACK_LATENCY, outcome.to_dict()["tablet_stats"][0])
+            self.assertNotIn(hw.ACK_LATENCY, outcome.to_dict()["synthetic_stats"][0])
+            self.assertEqual(outcome.synthetic_stats[0].source, "daemon")
+            self.assertEqual(outcome.identity["backend"], ["x264"])
+
     def test_quit_prints_resume_command_with_original_selection_and_serial(self):
         printed = []
         with TemporaryDirectory() as root, patch.object(hw, "run_check", side_effect=hw.QuitRun):
@@ -193,12 +371,64 @@ class ReportTest(unittest.TestCase):
 
 
 class HardwareHelpersTest(unittest.TestCase):
+    def test_install_build_and_apk_install_precede_daemon(self):
+        ctx = Mock(spec=hw.CheckSession)
+        ctx.say = Mock()
+        success = subprocess.CompletedProcess([], 0, b"", b"")
+        ctx.command.return_value = ctx.adb.return_value = success
+        ctx.daemon.return_value = nullcontext(Path("daemon.log"))
+        hw.check_install(ctx)
+        operations = [item.args[0] for item in ctx.mock_calls
+                      if item[0] in {"command", "adb", "wait"}]
+        self.assertEqual(operations[:3], ["host-build", "apk-build", "apk-install"])
+        self.assertEqual(ctx.command.call_args_list[0].args[1:], ("make", "-C", "host"))
+        self.assertEqual(ctx.command.call_args_list[1].args[1:], ("./gradlew", "assembleDebug"))
+        self.assertEqual(ctx.adb.call_args.args[1:3], ("install", "-r"))
+        ctx.reset_mock()
+        ctx.adb.return_value = subprocess.CompletedProcess([], 1, b"", b"install failed")
+        with self.assertRaisesRegex(OSError, "APK installation failed"):
+            hw.check_install(ctx)
+        ctx.daemon.assert_not_called()
+
+    def test_cursor_checks_overlay_and_embedded_and_keeps_their_verdicts(self):
+        ctx = Mock(spec=hw.CheckSession)
+        ctx.daemon.side_effect = [nullcontext(Path(mode + ".log")) for mode in ("overlay", "embedded")]
+        ctx.judge.side_effect = [("pass", ""), ("fail", "stayed visible")]
+        with patch.object(hw, "read_log", return_value=""), patch.object(hw, "restart_app") as restart:
+            status, note = hw.check_cursor(ctx)
+        self.assertEqual(ctx.daemon.call_args_list, [call("overlay", "--cursor", "overlay", trace="cursor"),
+                                                    call("embedded", "--cursor", "embedded", trace="cursor")])
+        self.assertEqual(restart.call_args_list, [call(ctx, "overlay-hidden-reconnect"),
+                                                 call(ctx, "embedded-hidden-reconnect")])
+        self.assertEqual(status, "fail")
+        self.assertIn("embedded: fail (stayed visible)", note)
+
+    def test_x264_checks_require_backend_capture_and_decoder_evidence(self):
+        ctx = Mock(spec=hw.CheckSession)
+        log = Path("daemon.log")
+        ctx.daemon.return_value = nullcontext(log)
+        ctx.judge.return_value = ("pass", "")
+        self.assertIn("shared-memory", hw.check_shm_x264(ctx))
+        ctx.daemon.assert_called_once_with("shm-x264", "--encoder", "x264")
+        self.assertEqual([item.args[1] for item in ctx.wait.call_args_list[:3]], [
+            "tdcap: using x264 encoder", "tdcap: format .*", r"tdcap: captured [1-9]\d* dropped "])
+        self.assertIn("capture->on-screen", ctx.wait.call_args.args[1])
+        self.assertEqual(hw.check_forced_x264(ctx), ("pass", ""))
+        ctx.daemon.assert_called_with("forced-x264", "--encoder", "x264")
+        ctx.wait.side_effect = OSError("No decoder-release ACK")
+        with self.assertRaises(OSError):
+            hw.check_shm_x264(ctx)
+        with self.assertRaisesRegex(hw.CheckSkipped, "Blocked on peer refusal"):
+            hw.check_hevc_refusal(ctx)
+
     def test_idle_refinement_uses_the_owners_verdict_for_both_modes(self):
         ctx = Mock(spec=hw.CheckSession)
         ctx.daemon.side_effect = [nullcontext(Path(mode + ".log")) for mode in ("vbr", "cbr")]
         ctx.judge.return_value = ("fail", "Only VBR sharpened.")
         self.assertEqual(hw.check_refinement(ctx), ("fail", "Only VBR sharpened."))
         self.assertEqual([call.args[0] for call in ctx.daemon.call_args_list], ["vbr", "cbr"])
+        self.assertEqual(ctx.daemon.call_args_list, [call("vbr", "--rc", "vbr", trace="refine"),
+                                                    call("cbr", "--rc", "cbr", trace="refine")])
         self.assertEqual([call.args[0].split(":")[0] for call in ctx.ready.call_args_list], ["VBR", "CBR"])
         self.assertEqual(ctx.wait.call_count, 2)
         ctx.judge.assert_called_once()
@@ -214,6 +444,8 @@ class HardwareHelpersTest(unittest.TestCase):
                     pass
                 self.assertEqual(runner.process.call_args.args[0][-2:],
                                  ["--layout-file", str(directory / "layout.json")])
+                self.assertEqual(runner.process.call_args.args[0][-4:-2],
+                                 ["--sprite-file", str(directory / "daemon-sprite.bin")])
                 with ctx.daemon(layout_name="layout-hotplug.json"):
                     pass
                 self.assertEqual(runner.process.call_args.args[0][-2:],
@@ -306,7 +538,7 @@ class HardwareHelpersTest(unittest.TestCase):
         self.assertEqual((kind, hello[:6]), (b"H", b"TABD\x04\x00"))
         kind, config = hw.read_record(BytesIO(hw.config(4, 1280, 720)))
         self.assertEqual((kind, struct.unpack("<HIIB", config)), (b"C", (4, 1280, 720, 0)))
-        with patch.object(hw, "MAX_RECORD", 24):
+        with patch.object(hw.daemon_module(), "MAX_MSG", 24):
             padded = hw.padded_keyframe(b"data")
             self.assertEqual(len(padded), 24)
             self.assertEqual(padded[:9], b"data\0\0\0\1\x0c")
@@ -323,12 +555,19 @@ class HardwareHelpersTest(unittest.TestCase):
         self.assertFalse(hw.layout_matches({}, applied))
         self.assertFalse(hw.layout_matches(saved, applied[:1]))
         self.assertFalse(hw.layout_matches(saved, [applied[0], ("Meta-0", 1920, 0, 1.0)]))
+        self.assertFalse(hw.layout_matches(saved, [applied[0], ("Meta-0", 1800, 0, 1.75)]))
 
     def test_shutdown_requires_zero_status_without_fallback(self):
         ok = "hwcheck: tdcap exit after EOF: 0"
         self.assertTrue(hw.clean_capture_shutdown(ok))
         self.assertFalse(hw.clean_capture_shutdown(ok + "\n hwcheck: tdcap kill fallback"))
         self.assertFalse(hw.clean_capture_shutdown(""))
+        self.assertFalse(hw.clean_capture_shutdown("hwcheck: tdcap exit after EOF: 1"))
+        ctx = Mock(spec=hw.CheckSession)
+        ctx.daemon.return_value = nullcontext(Path("daemon.log"))
+        with patch.object(hw, "fakeclient"), patch.object(hw, "read_log", return_value=ok[:-1] + "1"):
+            with self.assertRaisesRegex(OSError, "No clean tdcap exit"):
+                hw.check_clean_shutdown(ctx)
 
     def test_screenshot_saves_only_valid_png_and_records_filename(self):
         args = ("adb", "-s", "tablet", "exec-out", "screencap", "-p")
@@ -344,4 +583,7 @@ class HardwareHelpersTest(unittest.TestCase):
             runner.responses[args] = 0, b"not a PNG"
             with self.assertRaises(OSError):
                 ctx.screenshot("reconnect")
+            runner.responses[args] = 1, png
+            with self.assertRaises(OSError):
+                ctx.screenshot("nonzero")
             self.assertEqual(len(ctx.screenshots), 1)

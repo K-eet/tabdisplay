@@ -114,11 +114,33 @@ PipeWire negotiates buffers; it does not switch encoders after streaming starts.
 
 ### Guided hardware verification
 
-Walk through the 17 hardware-only checks, capture daemon logs, stats lines, and `adb` screenshots, and write one JSON results file. Use `--list`, `--only`, `--from`, or `--resume` to list, select, or resume checks.
+Walk through 20 hardware checks and write a JSON report with machine facts,
+results, and paths to daemon logs and `adb` screenshots. Checks 18–20 cover
+Mutter shared-memory capture with x264, forced x264 playback on the tablet,
+and HEVC-only peer refusal. The last check is skipped as blocked: the current
+daemon replaces the existing peer instead of refusing an incompatible one.
 
 ```sh
 /usr/bin/python3 bench/hwcheck.py
 ```
+
+**Before running:** Connect and authorize the tablet over USB. This run stops
+`tabdisplay.service`, replaces the installed APK, and temporarily changes
+tablet display settings. Check 11 builds the host and APK and installs the APK
+before any other check, even with `--only` or `--from`. The script attempts to
+restore the user service if it was running and records restoration errors.
+
+Use `--list` to see the numbered checks. Use `--resume <report.json> --only N`
+to retry a failed or skipped check on the same hardware without losing earlier
+attempts. A failed requested check exits with status 1.
+
+The motion check measures VAAPI and x264 separately: FPS, ACKs per second,
+CPU use for `tdcap` and `tabdisplayd` (100% = one CPU core), and
+`capture_to_decoder_release_ack_ms`, which is not panel scan-out latency.
+The documented 60 fps and latency baseline applies only to VAAPI; that trial
+also requires at least 59 decoder-release ACKs per second in every complete
+window, allowing for frames in flight at the window boundaries. Tablet
+measurements and synthetic fake-client ACKs are stored separately.
 
 ### Build and unit tests
 

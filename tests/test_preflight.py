@@ -8,6 +8,12 @@ from unittest.mock import Mock, patch
 
 from host import preflight as pf
 
+MUTTER_OWNER = (
+    "gdbus", "call", "--session", "--dest", "org.freedesktop.DBus",
+    "--object-path", "/org/freedesktop/DBus", "--method",
+    "org.freedesktop.DBus.NameHasOwner", "org.gnome.Mutter.ScreenCast",
+)
+
 
 class FakeProbe(pf.SystemProbe):
     def __init__(self):
@@ -21,6 +27,8 @@ class FakeProbe(pf.SystemProbe):
         self.libraries = set()
         self.sockets = set()
         self.modules = {}
+        self.displays = {}
+        self.encoders = set()
 
     def env(self, name):
         return self.environment.get(name)
@@ -50,6 +58,12 @@ class FakeProbe(pf.SystemProbe):
     def socket_reachable(self, path):
         return path in self.sockets
 
+    def x_display(self, display):
+        return self.displays.get(display, pf.XDisplay.UNREACHABLE)
+
+    def avcodec_has_encoder(self, name):
+        return name in self.encoders
+
     def import_module(self, name):
         if name not in self.modules:
             raise ImportError(name)
@@ -71,23 +85,58 @@ class PreflightTests(unittest.TestCase):
         self.probe.environment.update(XDG_SESSION_TYPE="x11", XDG_CURRENT_DESKTOP="ubuntu:GNOME")
         self.assert_status(pf.check_desktop, pf.Status.FAIL, "x11")
         self.probe.environment["XDG_SESSION_TYPE"] = "wayland"
-        self.assert_status(pf.check_desktop, pf.Status.PASS, "GNOME")
+        self.assert_status(pf.check_desktop, pf.Status.WARN, "gdbus is not available")
+        self.probe.tools.add("gdbus")
+        self.probe.commands[MUTTER_OWNER] = (0, "(false,)\n")
+        self.assert_status(pf.check_desktop, pf.Status.FAIL, "no Mutter ScreenCast owner")
+        self.probe.commands[MUTTER_OWNER] = (1, "Could not connect")
+        self.assert_status(pf.check_desktop, pf.Status.FAIL, "could not query the session bus")
         self.probe.environment["XDG_CURRENT_DESKTOP"] = "KDE"
-        self.assert_status(pf.check_desktop, pf.Status.WARN, "requires GNOME")
+        self.assert_status(pf.check_desktop, pf.Status.WARN, "unverified")
         self.probe.environment["DESKTOP_SESSION"] = "gnome-wayland"
-        self.assert_status(pf.check_desktop, pf.Status.PASS)
+        self.assert_status(pf.check_desktop, pf.Status.FAIL, "could not query")
+        self.probe.commands[MUTTER_OWNER] = (0, "(true,)\n")
+        self.assert_status(pf.check_desktop, pf.Status.PASS, "Mutter ScreenCast owner")
 
-    def test_xwayland_can_be_detected_by_display_or_binary(self):
-        self.assert_status(pf.check_xwayland, pf.Status.WARN)
-        self.probe.environment["DISPLAY"] = ":0"
-        self.assert_status(pf.check_xwayland, pf.Status.PASS)
-        self.probe.environment.clear()
+    def test_xwayland_requires_a_reachable_xwayland_display_with_xfixes(self):
         self.probe.tools.add("Xwayland")
+        self.assert_status(pf.check_xwayland, pf.Status.WARN)
+        self.probe.environment["DISPLAY"] = ":999"
+        self.assert_status(pf.check_xwayland, pf.Status.WARN, "Could not open DISPLAY")
+        self.probe.environment["DISPLAY"] = ":0"
+        self.probe.displays[":0"] = pf.XDisplay.NOT_XWAYLAND
+        self.assert_status(pf.check_xwayland, pf.Status.WARN, "does not advertise the XWAYLAND extension")
+        self.probe.displays[":0"] = pf.XDisplay.NO_XFIXES
+        self.assert_status(pf.check_xwayland, pf.Status.WARN, "does not advertise XFixes")
+        self.probe.displays[":0"] = pf.XDisplay.READY
+        self.assert_status(pf.check_xwayland, pf.Status.WARN, "client library is unavailable")
+        self.probe.libraries.add("libXfixes.so.3")
         self.assert_status(pf.check_xwayland, pf.Status.PASS)
+
+    def test_system_x_display_queries_extensions_on_the_open_connection(self):
+        with patch.object(pf.ctypes, "CDLL") as load:
+            x11 = load.return_value
+            x11.XOpenDisplay.return_value = 42
+            for advertised, expected in (
+                ([False], pf.XDisplay.NOT_XWAYLAND),
+                ([True, False], pf.XDisplay.NO_XFIXES),
+                ([True, True], pf.XDisplay.READY),
+            ):
+                with self.subTest(advertised=advertised):
+                    x11.XQueryExtension.reset_mock()
+                    x11.XCloseDisplay.reset_mock()
+                    x11.XQueryExtension.side_effect = advertised
+                    self.assertIs(pf.SystemProbe().x_display(":0"), expected)
+                    names = [call.args[:2] for call in x11.XQueryExtension.call_args_list]
+                    self.assertEqual(names, [(42, b"XWAYLAND"), (42, b"XFIXES")][:len(advertised)])
+                    x11.XCloseDisplay.assert_called_once_with(42)
 
     def test_pipewire_client_answer(self):
-        self.probe.tools.add("pw-cli")
+        self.probe.tools.update(("pw-cli", "systemctl"))
         self.assert_status(pf.check_pipewire, pf.Status.FAIL)
+        self.probe.commands["systemctl", "--user", "is-active", "pipewire"] = (0, "active")
+        result = self.assert_status(pf.check_pipewire, pf.Status.WARN, "pw-cli could not reach")
+        self.assertIn("User service state: active", result.detail)
         self.probe.commands["pw-cli", "info", "0"] = (0, "Core")
         self.assert_status(pf.check_pipewire, pf.Status.PASS, "responded")
 
@@ -96,10 +145,10 @@ class PreflightTests(unittest.TestCase):
         self.probe.tools.add("systemctl")
         self.assert_status(pf.check_pipewire, pf.Status.FAIL)
         self.probe.commands["systemctl", "--user", "is-active", "pipewire"] = (0, "active")
-        self.assert_status(pf.check_pipewire, pf.Status.PASS, "service")
+        self.assert_status(pf.check_pipewire, pf.Status.WARN, "User service state: active")
         self.probe.commands.clear()
         self.probe.sockets.add(Path("/run/user/1000/pipewire-0"))
-        self.assert_status(pf.check_pipewire, pf.Status.PASS, "socket")
+        self.assert_status(pf.check_pipewire, pf.Status.WARN, "socket")
 
     def test_secondary_vaapi_encoders_warn_when_default_is_unavailable(self):
         first, second = "/dev/dri/renderD128", "/dev/dri/renderD129"
@@ -110,8 +159,10 @@ class PreflightTests(unittest.TestCase):
             0, "    VAProfileH264Main : VAEntrypointEncSlice\n"
                "    VAProfileHEVCMain : VAEntrypointEncSliceLP\n",
         )
-        result = self.assert_status(pf.check_encoder, pf.Status.WARN, f"H.264 and HEVC encode on {second}")
-        self.assertIn(f"tdcap uses {first}", result.hint)
+        self.assert_status(pf.check_encoder, pf.Status.FAIL, f"tdcap uses {first}")
+        self.probe.encoders.add("libx264")
+        result = self.assert_status(pf.check_encoder, pf.Status.WARN, f"advertised by vainfo on {second}")
+        self.assertIn(f"tdcap uses {first}", result.detail)
 
     def test_default_vaapi_encoder_passes_even_if_listed_after_secondary(self):
         first, second = "/dev/dri/renderD128", "/dev/dri/renderD129"
@@ -121,7 +172,8 @@ class PreflightTests(unittest.TestCase):
             self.probe.commands["vainfo", "--display", "drm", "--device", node] = (
                 0, "    VAProfileH264Main : VAEntrypointEncSlice\n"
             )
-        self.assert_status(pf.check_encoder, pf.Status.PASS, f"H.264 encode on {first}")
+        result = self.assert_status(pf.check_encoder, pf.Status.PASS, f"H.264 encode advertised by vainfo on {first}")
+        self.assertIn("live encode not run", result.detail)
 
     def test_hevc_only_points_out_the_daemon_default(self):
         node = "/dev/dri/renderD128"
@@ -131,35 +183,53 @@ class PreflightTests(unittest.TestCase):
             0, "    VAProfileH264Main : VAEntrypointVLD\n"
                "    VAProfileHEVCMain : VAEntrypointEncSliceLP\n",
         )
-        result = self.assert_status(pf.check_encoder, pf.Status.PASS, "VAAPI HEVC encode")
+        result = self.assert_status(pf.check_encoder, pf.Status.WARN, "VAAPI HEVC encode")
         self.assertIn("--codec hevc", result.hint)
+        self.assertIn("Default H.264 needs", result.hint)
+        self.probe.encoders.add("libx264")
+        result = self.assert_status(pf.check_encoder, pf.Status.WARN, "VAAPI HEVC encode")
+        self.assertIn("fall back to libx264", result.hint)
 
     def test_software_encoders_with_no_render_nodes_or_no_vainfo(self):
-        self.probe.tools.add("ffmpeg")
-        self.probe.commands["ffmpeg", "-hide_banner", "-encoders"] = (
-            0, " V....D libx264              libx264 H.264 / AVC\n"
-               " V....D libx265              libx265 H.265 / HEVC\n",
-        )
+        self.probe.encoders.add("libx264")
         result = self.assert_status(pf.check_encoder, pf.Status.WARN, "No DRM render nodes")
-        self.assertIn("libx264, libx265", result.detail)
+        self.assertIn("libavcodec provides libx264", result.detail)
+        self.assertIn("higher CPU", result.hint)
         self.assertIn("60 fps", result.hint)
         self.probe.nodes = ["/dev/dri/renderD128"]
         self.assert_status(pf.check_encoder, pf.Status.WARN, "vainfo not found")
 
+    def test_libx265_is_not_a_tdcap_fallback_and_ffmpeg_cli_is_not_evidence(self):
+        self.probe.encoders.add("libx265")
+        self.probe.tools.add("ffmpeg")
+        cmd = ("ffmpeg", "-hide_banner", "-encoders")
+        for encoder in ("libx265", "libx264"):
+            with self.subTest(encoder=encoder):
+                self.probe.commands[cmd] = (0, f" V....D {encoder} valid command output\n")
+                self.assert_status(pf.check_encoder, pf.Status.FAIL, "libx264 was not found")
+
+    def test_system_avcodec_lookup_uses_the_library_selected_for_tdcap(self):
+        result = subprocess.CompletedProcess([], 0, "/opt/ffmpeg/lib\n")
+        with patch.object(pf.SystemProbe, "run_cmd", return_value=result) as cmd, patch.object(pf.ctypes, "CDLL") as load:
+            lookup = load.return_value.avcodec_find_encoder_by_name
+            lookup.side_effect = [None, 42]
+            self.assertFalse(pf.SystemProbe().avcodec_has_encoder("libx264"))
+            self.assertTrue(pf.SystemProbe().avcodec_has_encoder("libx264"))
+            cmd.assert_called_with("pkg-config", "--variable=libdir", "libavcodec")
+            load.assert_called_with("/opt/ffmpeg/lib/libavcodec.so")
+            lookup.assert_called_with(b"libx264")
+
     def test_decoder_only_vaapi_and_unrelated_software_encoders_fail(self):
         node = "/dev/dri/renderD128"
         self.probe.nodes = [node]
-        self.probe.tools.update(("vainfo", "ffmpeg"))
+        self.probe.tools.add("vainfo")
         self.probe.commands["vainfo", "--display", "drm", "--device", node] = (
             0, "    VAProfileH264Main : VAEntrypointVLD\n"
                "    VAProfileAV1Profile0 : VAEntrypointEncSlice\n"
                "    VAProfileHEVCMain : VAEntrypointEncSliceLP_unrecognized\n",
         )
-        cmd = ("ffmpeg", "-hide_banner", "-encoders")
-        self.probe.commands[cmd] = (0, " V....D libx264rgb  description mentions libx264\n")
+        self.probe.encoders.add("libx264rgb")
         self.assert_status(pf.check_encoder, pf.Status.FAIL, "No VAAPI")
-        self.probe.commands[cmd] = (1, " V....D libx264  invalid command output\n")
-        self.assert_status(pf.check_encoder, pf.Status.FAIL)
 
     def test_adb_missing_disconnected_unauthorized_and_authorized(self):
         self.assert_status(pf.check_adb, pf.Status.FAIL, "not found")
@@ -173,9 +243,24 @@ class PreflightTests(unittest.TestCase):
         self.assert_status(pf.check_adb, pf.Status.WARN, "no authorized device")
         self.probe.commands[cmd] = (0, header + "serial1\tunauthorized\n")
         self.assert_status(pf.check_adb, pf.Status.WARN, "unauthorized")
-        self.probe.commands[cmd] = (0, header + "serial1\tunauthorized\nserial2\tdevice\n")
+        self.probe.commands[cmd] = (0, header + "serial2\tdevice\n")
         result = self.assert_status(pf.check_adb, pf.Status.PASS, "connected")
         self.assertNotIn("serial2", result.detail)
+
+    def test_adb_requires_a_unique_device_or_authorized_serial_override(self):
+        self.probe.tools.add("adb")
+        command = ("adb", "devices")
+        self.probe.commands[command] = (0, "List of devices attached\nfirst\tdevice\nsecond\tdevice\n")
+        result = self.assert_status(pf.check_adb, pf.Status.WARN, "multiple devices")
+        self.assertIn("ADB_SERIAL", result.hint)
+        self.probe.environment["ADB_SERIAL"] = "missing"
+        self.assert_status(pf.check_adb, pf.Status.WARN, "does not select an authorized device")
+        self.probe.environment["ADB_SERIAL"] = "second"
+        self.assert_status(pf.check_adb, pf.Status.PASS, "selects an authorized device")
+        self.probe.commands[command] = (0, "List of devices attached\nfirst\tdevice\nsecond\tunauthorized\n")
+        self.assert_status(pf.check_adb, pf.Status.WARN, "does not select an authorized device")
+        del self.probe.environment["ADB_SERIAL"]
+        self.assert_status(pf.check_adb, pf.Status.WARN, "multiple devices")
 
     def test_build_tools_list_missing_commands(self):
         self.probe.tools.add("gcc")
@@ -227,6 +312,8 @@ class PreflightTests(unittest.TestCase):
         self.assert_status(pf.check_uinput, pf.Status.WARN, "not readable and writable")
         self.probe.writable.add(path)
         self.assert_status(pf.check_uinput, pf.Status.PASS)
+        self.probe.readable.remove(path)
+        self.assert_status(pf.check_uinput, pf.Status.WARN, "not readable and writable")
 
     def test_jdk_is_optional_but_requires_version_seventeen(self):
         self.assert_status(pf.check_jdk, pf.Status.WARN)
@@ -259,9 +346,10 @@ class PreflightTests(unittest.TestCase):
             "hint": "Log in to a GNOME Shell session on Wayland.",
         })
 
-    def test_cli_human_report_and_warnings_do_not_fail(self):
+    def populate_required_host(self):
         self.probe.environment.update(XDG_SESSION_TYPE="wayland", XDG_CURRENT_DESKTOP="GNOME")
-        self.probe.tools.update(("adb", "gcc", "make", "pkg-config", "pw-cli", "vainfo"))
+        self.probe.tools.update(("adb", "gcc", "gdbus", "make", "pkg-config", "pw-cli", "vainfo"))
+        self.probe.commands[MUTTER_OWNER] = (0, "(true,)\n")
         self.probe.commands["pw-cli", "info", "0"] = (0, "Core")
         node = "/dev/dri/renderD128"
         self.probe.nodes = [node]
@@ -273,6 +361,27 @@ class PreflightTests(unittest.TestCase):
             self.probe.commands["pkg-config", "--exists", lib] = (0, "")
         self.probe.libraries.update(pf.X11_LIBRARIES)
         self.probe.modules.update({name: Mock() for name in ("gi", "gi.repository.GLib", "gi.repository.Gio")})
+
+    def test_cli_json_returns_zero_when_every_check_passes(self):
+        self.populate_required_host()
+        self.probe.environment.update(DISPLAY=":0", ANDROID_HOME="/opt/sdk")
+        self.probe.displays[":0"] = pf.XDisplay.READY
+        self.probe.commands["adb", "devices"] = (0, "List of devices attached\nserial\tdevice\n")
+        self.probe.modules["gi.repository.Gtk"] = Mock()
+        self.probe.paths.update(("/dev/uinput", "/opt/sdk/platforms/android-34/android.jar",
+                                 "/opt/sdk/build-tools/34.0.0/aapt2"))
+        self.probe.readable.add("/dev/uinput")
+        self.probe.writable.add("/dev/uinput")
+        self.probe.tools.add("javac")
+        self.probe.commands["/usr/bin/javac", "-version"] = (0, "javac 17\n")
+        output = StringIO()
+        with redirect_stdout(output):
+            self.assertEqual(pf.main(["--json"], self.probe), 0)
+        statuses = [item["status"] for item in json.loads(output.getvalue())]
+        self.assertEqual(statuses, ["PASS"] * 13)
+
+    def test_cli_human_report_and_warnings_do_not_fail(self):
+        self.populate_required_host()
         output = StringIO()
         with redirect_stdout(output):
             self.assertEqual(pf.main([], self.probe), 0)
