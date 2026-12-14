@@ -488,21 +488,8 @@ class Daemon:
         if client is None:
             return
         if kind == b"V":
-            key = body[12] & 1
-            with self.ack_cond:
-                if self.client is not client or (not self.client_synced and not key):
-                    return
-                deadline = time.monotonic() + 0.5
-                while (self.sent - self.acked >= self.MAX_IN_FLIGHT
-                       and self.client is client):
-                    left = deadline - time.monotonic()
-                    if left <= 0:
-                        break
-                    self.ack_cond.wait(left)
-                if self.client is not client:
-                    return
-                self.client_synced = True
-                self.sent += 1
+            if not self._reserve_video_frame(client, bool(body[12] & 1)):
+                return
             with self.stats.lock:
                 self.stats.frames += 1
                 self.stats.bytes += len(body)
@@ -513,6 +500,25 @@ class Daemon:
             with self.stats.lock:
                 self.stats.relay.append(
                     time.monotonic_ns() // 1000 - ts - spent)
+
+    def _reserve_video_frame(self, client, is_keyframe):
+        with self.ack_cond:
+            if self.client is not client:
+                return False
+            if not self.client_synced and not is_keyframe:
+                return False
+            deadline = time.monotonic() + 0.5
+            while (self.sent - self.acked >= self.MAX_IN_FLIGHT
+                   and self.client is client):
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    break
+                self.ack_cond.wait(left)
+            if self.client is not client:
+                return False
+            self.client_synced = True
+            self.sent += 1
+            return True
 
     def send(self, client, data):
         try:
