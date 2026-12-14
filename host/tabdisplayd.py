@@ -336,7 +336,7 @@ class Capture:
                     if not chunk:
                         raise EOFError
                     body += chunk
-                self.on_record(head, bytes(body))
+                self.on_record(self, head, bytes(body))
         except (EOFError, OSError, ValueError):
             pass
         code = self.proc.wait()
@@ -424,8 +424,9 @@ class Daemon:
     MAX_IN_FLIGHT = 4
     LINGER = 3.0        # keep the monitor this long after a client drops
 
-    def __init__(self, args):
+    def __init__(self, args, record_limit=None):
         self.args = args
+        self.record_limit = record_limit
         self.bus = Gio.bus_get_sync(Gio.BusType.SESSION)
         self.layout = Layout(self.bus, args.layout_file, args.scale)
         self.lock = threading.RLock()
@@ -452,63 +453,82 @@ class Daemon:
 
     # -- records from tdcap (tdcap-out thread) ------------------------------
 
-    def on_record(self, head, body):
-        if len(body) > MAX_MSG:
-            with self.lock:
-                if self.client is not None:
-                    self.drop_client(self.client, "encoder record exceeds the wire limit")
-            return
+    def on_record(self, source, head, body):
         kind = head[:1]
+        with self.ack_cond:
+            if self.capture is not source:
+                return
+            client = self.client
+            if self.record_limit is not None and len(body) > self.record_limit:
+                if client is not None:
+                    log.warning("encoder record exceeds the wire limit")
+                    # Wake the client reader to drop this connection, without
+                    # taking the teardown lock on the capture pump.
+                    try:
+                        client.shutdown(socket.SHUT_RDWR)
+                    except OSError:
+                        pass
+                return
+            record = head + body
+            if kind == b"S":
+                self.sprite = record
+                if len(body) > 16:
+                    self._save_sprite(record)
+            elif kind == b"P":
+                self.pointer = record
+                self._note_pointer_crossing(bool(body[8]))
         if kind == b"S":
-            self.sprite = head + body
-            if len(body) > 16:
-                self._save_sprite(head + body)
             if DEBUG:
                 log.info("sprite %s, %d bytes, %d non-transparent px",
                          struct.unpack_from("<IIii", body), len(body) - 16,
                          sum(1 for a in body[19::4] if a))
         elif kind == b"P":
-            self.pointer = head + body
-            on = bool(body[8])
             if DEBUG:
                 log.info("pointer %s", struct.unpack("<iiB", body))
-            if on != self.pointer_on:
-                # Crossing onto or off the monitor is when mutter leaves
-                # a stale pointer image behind (see scrub.py). Repaint
-                # once the crossing has settled.
-                self.pointer_on = on
-                rect = self.layout.virtual_rect
-                if rect:
-                    self.scrubber.scrub(*rect, delay=0.12)
-        client = self.client
         if client is None:
             return
         if kind == b"V":
-            key = body[12] & 1
-            if not self.client_synced:
-                if not key:
-                    return
-                self.client_synced = True
-            with self.ack_cond:
-                deadline = time.monotonic() + 0.5
-                while (self.sent - self.acked >= self.MAX_IN_FLIGHT
-                       and self.client is client):
-                    left = deadline - time.monotonic()
-                    if left <= 0:
-                        break
-                    self.ack_cond.wait(left)
-                self.sent += 1
+            if not self._reserve_video_frame(source, client, bool(body[12] & 1)):
+                return
             with self.stats.lock:
                 self.stats.frames += 1
                 self.stats.bytes += len(body)
                 self.stats.encode.append(struct.unpack_from("<I", body, 8)[0])
-        self.send(client, head + body)
+        self.send(client, record)
         if kind == b"V":
             ts, spent = struct.unpack_from("<QI", body)
             with self.stats.lock:
                 self.stats.relay.append(
                     time.monotonic_ns() // 1000 - ts - spent)
 
+    def _note_pointer_crossing(self, on):
+        if on != self.pointer_on:
+            # Crossing onto or off the monitor is when mutter leaves
+            # a stale pointer image behind (see scrub.py). Repaint
+            # once the crossing has settled.
+            self.pointer_on = on
+            rect = self.layout.virtual_rect
+            if rect:
+                self.scrubber.scrub(*rect, delay=0.12)
+
+    def _reserve_video_frame(self, source, client, is_keyframe):
+        with self.ack_cond:
+            if self.capture is not source or self.client is not client:
+                return False
+            if not self.client_synced and not is_keyframe:
+                return False
+            deadline = time.monotonic() + 0.5
+            while (self.sent - self.acked >= self.MAX_IN_FLIGHT
+                   and self.client is client):
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    break
+                self.ack_cond.wait(left)
+            if self.capture is not source or self.client is not client:
+                return False
+            self.client_synced = True
+            self.sent += 1
+            return True
     def send(self, client, data):
         try:
             with self.send_lock:
@@ -593,23 +613,26 @@ class Daemon:
                 conn.sendall(pack_msg("C", struct.pack(
                     "<HIIB", VERSION, width, height,
                     1 if self.args.codec == "hevc" else 0)))
-                # An empty image means "hidden" and is not worth replaying.
-                if self.sprite is None or len(self.sprite) <= 21:
-                    self.sprite = self._load_sprite()
-                for cached in (self.sprite, self.pointer):
-                    if cached:
-                        conn.sendall(cached)
                 with self.ack_cond:
+                    # An empty image means "hidden" and is not worth replaying.
+                    if self.sprite is None or len(self.sprite) <= 21:
+                        self.sprite = self._load_sprite()
+                    for cached in (self.sprite, self.pointer):
+                        if cached:
+                            conn.sendall(cached)
                     self.sent = self.acked = 0
-                self.client_synced = False
-                self.client = conn
+                    self.client_synced = False
+                    self.client = conn
+                    if self.capture is None:
+                        self.pointer = None
                 if self.capture is None:
-                    self.pointer = None
                     self.layout.settled = False
-                    self.capture = Capture(self.bus, self.args, width, height,
-                                           self.layout, self.on_record,
-                                           self.on_capture_exit)
-                    self.capture.start()
+                    capture = Capture(self.bus, self.args, width, height,
+                                      self.layout, self.on_record,
+                                      self.on_capture_exit)
+                    with self.ack_cond:
+                        self.capture = capture
+                    capture.start()
                     if not self.args.no_input:
                         self.input = inputdev.open_devices(
                             width, height, dpi, self.layout.virtual_spec)
@@ -617,9 +640,8 @@ class Daemon:
                     self.capture.command("idr")
             except Exception as exc:
                 log.error("could not start the display: %s", exc)
-                self.client = None
-                conn.close()
                 self.teardown("startup failed")
+                conn.close()
                 return
 
         try:
@@ -656,11 +678,11 @@ class Daemon:
                     pass
                 return
             log.info("tablet disconnected (%s)", why)
-            self.client = None
+            with self.ack_cond:
+                self.client = None
+                self.ack_cond.notify_all()
             if self.input is not None:
                 self.input.release_all()    # no finger left held down
-            with self.ack_cond:
-                self.ack_cond.notify_all()
             try:
                 conn.shutdown(socket.SHUT_RDWR)
             except OSError:
@@ -686,16 +708,20 @@ class Daemon:
             devices, self.input = self.input, None
             if devices is not None:
                 devices.close()
-            capture, self.capture = self.capture, None
+            with self.ack_cond:
+                capture, self.capture = self.capture, None
+                client, self.client = self.client, None
+                self.pointer = None
+                self.ack_cond.notify_all()
+            if client is not None:
+                try:
+                    client.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+                client.close()
             if capture is not None:
                 log.info("removing the virtual monitor (%s)", why)
                 capture.stop()
-            client, self.client = self.client, None
-            if client is not None:
-                try:
-                    client.close()
-                except OSError:
-                    pass
 
     # -- housekeeping -------------------------------------------------------
 
@@ -879,7 +905,7 @@ def main():
     args = build_parser().parse_args()
     logging.basicConfig(level=logging.INFO,
                         format="%(asctime)s %(levelname)-5s %(message)s")
-    daemon = Daemon(args)
+    daemon = Daemon(args, record_limit=MAX_MSG)
     for target in (daemon.serve, daemon.stats_loop, daemon.idle_loop):
         threading.Thread(target=target, daemon=True).start()
     if not args.no_adb:
