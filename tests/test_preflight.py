@@ -395,6 +395,31 @@ class PreflightTests(unittest.TestCase):
         statuses = [item["status"] for item in json.loads(output.getvalue())]
         self.assertEqual(statuses, ["PASS"] * 13)
 
+    def test_hardware_json_reports_independent_encoder_capabilities_and_status_only_dependencies(self):
+        self.populate_required_host()
+        node = "/dev/dri/renderD128"
+        vainfo = ("vainfo", "--display", "drm", "--device", node)
+        self.probe.commands[vainfo] = (0, "VAProfileH264Main : VAEntrypointEncSlice\n"
+                                         "VAProfileHEVCMain : VAEntrypointEncSliceLP\n")
+
+        def capabilities():
+            output = StringIO()
+            with redirect_stdout(output):
+                pf.main(["--hardware-json"], self.probe)
+            return json.loads(output.getvalue())["capabilities"]
+
+        first = capabilities()
+        self.assertTrue(first["vaapi_h264"])
+        self.assertTrue(first["vaapi_hevc"])
+        self.assertFalse(first["x264"])
+        self.assertTrue(first["pipewire"])
+        self.assertTrue(first["host_build"])
+        self.assertFalse(first["uinput"])
+        self.probe.encoders.add("libx264")
+        self.probe.commands[vainfo] = (0, "VAProfileH264Main : VAEntrypointEncSlice\n")
+        self.probe.commands["adb", "devices", "-l"] = (0, "serial device usb:3-7 transport_id:88\n")
+        self.assertEqual(capabilities(), {**first, "vaapi_hevc": False, "x264": True})
+
     def test_cli_human_report_and_warnings_do_not_fail(self):
         self.populate_required_host()
         output = StringIO()

@@ -57,7 +57,8 @@ class CheckRegistryTest(unittest.TestCase):
 
     def test_number_selection_and_resume_ignore_completed_but_keep_skips(self):
         args = hw.parse_args(["--only", "1,3,9,17", "--from", "3", "--resume", "record.json"])
-        history = [hw.CheckOutcome(3, "codecs-dmabuf", "pass"),
+        history = [hw.CheckOutcome(3, "codecs-dmabuf", "pass",
+                                   capabilities=hw.check_capabilities(hw.CHECKS[2], {})),
                    hw.CheckOutcome(9, "adb-reverse-recovery", "skip"),
                    hw.CheckOutcome(17, "motion-benchmark", "fail")]
         self.assertEqual([item.number for item in hw.selected_checks(args.only, args.first, history, {"tablet": None})], [9, 17])
@@ -221,10 +222,12 @@ class StatsTest(unittest.TestCase):
 
 
 class ReportTest(unittest.TestCase):
-    def sample_report(self, root, specs=None):
+    def sample_report(self, root, specs=None, capabilities=None):
         facts = hw.machine_facts(FakeRunner(), "tablet")
         facts["gpu"]["render_nodes"]["/dev/dri/renderD128"] = {"device_path": "/sys/device"}
         facts["tablet"]["api"] = hw.CHARGER_API
+        if capabilities is not None:
+            facts["capabilities"] = capabilities
         specs = specs or [spec for spec in hw.CHECKS if spec.id == "motion-benchmark"]
         report = hw.RunReport(facts, str(root))
         for spec in specs:
@@ -255,7 +258,8 @@ class ReportTest(unittest.TestCase):
                 7: {"daemon.log": b"remembered layout:\n",
                     "saved-layout.json": b'{"eDP-1": {"pos": {"eDP-1": [0, 0], "virtual": [100, 0]}, "scale": 1.0}}'},
                 8: {"startup.log": b"touch and pen devices created\n",
-                    "late.log": b"virtual monitor did not appear in the layout\ntouch and pen devices created\n"},
+                    "late.log": b"virtual monitor did not appear in the layout\ntouch and pen devices created\n",
+                    **dict.fromkeys(("startup-inputwatch.log", "late-inputwatch.log"), b"inputwatch: attached to Meta-1\n")},
                 9: {"daemon.log": usb_recovery, "reverse-list.log": f"UsbFfs {hw.ADB_PORT} {hw.ADB_PORT}\n".encode() + command},
                 11: {**dict.fromkeys(("host-build.log", "apk-build.log", "apk-install.log"), command), "daemon.log": stream},
                 12: {"daemon.log": b"rejected connection: client speaks v4, daemon v5\n", "v5-recovery.log": keyframe,
@@ -339,7 +343,7 @@ class ReportTest(unittest.TestCase):
                 spec.number, spec.id, "pass", tablet_stats=samples, screenshots=screenshots,
                 artifacts=artifacts + screenshots, measurements=measurements,
                 identity={**hw.hardware_identity(facts), "commit": facts["git_commit"], "backend": backends},
-                tablet=facts["tablet"], stream_evidence=stream_evidence,
+                tablet=facts["tablet"], capabilities=hw.check_capabilities(spec, facts), stream_evidence=stream_evidence,
             ))
         return report
 
@@ -454,7 +458,8 @@ class ReportTest(unittest.TestCase):
 
     def test_resume_compares_cpu_identity_without_frequency_scaling(self):
         lscpu = ("env", "LC_ALL=C", "lscpu")
-        baseline = b"Architecture: x86_64\nCPU(s): 8\nModel name: Example CPU\nCPU(s) scaling MHz: 20%\n"
+        baseline = (b"Architecture: x86_64\nCPU(s): 8\nModel name: Example CPU\n"
+                    b"CPU(s) scaling MHz: 20%\nCPU MHz: 1100.0\n")
         spec = hw.CheckSpec(1, "probe", "test", "probe", Mock(return_value="passed"))
         with TemporaryDirectory() as root, patch.object(hw, "CHECKS", (spec,)):
             path = Path(root) / "report.json"
@@ -463,6 +468,7 @@ class ReportTest(unittest.TestCase):
             before = path.read_bytes()
             for old, new, status, message in (
                 (b"20%", b"70%", 0, "1 passed"),
+                (b"1100.0", b"3200.0", 0, "1 passed"),
                 (b"Example CPU", b"Different CPU", 1, "cpu does not match"),
                 (b"CPU(s): 8", b"CPU(s): 4", 1, "cpu does not match"),
             ):
@@ -526,6 +532,64 @@ class ReportTest(unittest.TestCase):
                         self.assertEqual(runner.commands.count(api), 2)
                     else:
                         shm.run.assert_called_once()
+
+    def test_resume_only_retries_checks_affected_by_capability_changes(self):
+        all_checks = set(range(1, 21))
+        expected = {
+            "desktop_wayland": all_checks, "pipewire": all_checks, "python_gi": all_checks,
+            "xwayland": {4}, "gtk4": {1, 8, 17}, "uinput": {8},
+            "host_build": {11}, "android_build": {11}, "vaapi_h264": set(range(1, 18)),
+            "vaapi_hevc": {3, 14}, "x264": all_checks - {3},
+        }
+
+        def retry(ctx):
+            ctx.build_install_succeeded = True
+            return "skip", "Attempted on the changed host"
+
+        for capability, pending in {None: set(), **expected}.items():
+            with self.subTest(capability=capability), TemporaryDirectory() as root:
+                specs = tuple(replace(spec, run=Mock(side_effect=retry)) for spec in hw.CHECKS)
+                with patch.object(hw, "CHECKS", specs):
+                    capabilities = dict.fromkeys(hw.CAPABILITY_KEYS, True)
+                    baseline = self.sample_report(root, specs, capabilities)
+                    output = Path(root) / "report.json"
+                    baseline.save(output)
+                    before = output.read_bytes()
+                    current = dict(capabilities)
+                    if capability:
+                        current[capability] = False
+                    checks = [{"name": "ADB", "status": "PASS", "detail": "transport_id:99", "hint": ""}]
+                    api = ("adb", "-s", "tablet", "shell", "getprop", "ro.build.version.sdk")
+                    runner = FakeRunner({api: (0, b"34"), (hw.PYTHON, "host/preflight.py", "--hardware-json"):
+                                         (0, json.dumps({"checks": checks, "capabilities": current}).encode())})
+                    with patch.object(hw, "gpu_facts", return_value=baseline.machine_facts["gpu"]):
+                        printed = []
+                        self.assertEqual(hw.main(["--resume", str(output)], runner, say=printed.append), 0)
+                    retried = pending | ({11} if pending else set())
+                    self.assertEqual({spec.number for spec in specs if spec.run.called}, retried)
+                    if not pending:
+                        self.assertIn("20 passed", printed[-1])
+                        self.assertEqual(output.read_bytes(), before)
+                    resumed = hw.RunReport.load(output)
+                    for previous, outcome in zip(baseline.outcomes, resumed.outcomes):
+                        self.assertEqual(outcome.attempts[0], previous.attempts[0])
+                        self.assertEqual(outcome.status, "skip" if outcome.number in retried else "pass")
+
+    def test_input_observer_failure_cannot_be_sealed_as_a_pass(self):
+        spec = hw.CHECKS[7]
+        for branch in ("startup", "late"):
+            for bad in (b"no monitor matched 'meta'\n", b"inputwatch: attached to eDP-1\n",
+                        b"inputwatch: attached to Meta-1\nno monitor matched 'meta'\n"):
+                with self.subTest(branch=branch, evidence=bad), TemporaryDirectory() as root:
+                    report = self.sample_report(root, (spec,))
+                    outcome, = report.outcomes
+                    self.assertEqual(outcome.status, "pass")
+                    (Path(root) / "8" / f"{branch}-inputwatch.log").write_bytes(bad)
+                    report.outcomes.clear()
+                    report.record(replace(outcome, attempts=[], evidence_sha256=None))
+                    result, = report.outcomes
+                    self.assertEqual(result.status, "fail")
+                    self.assertIn(f"see {branch}-inputwatch.log", result.detail)
 
     def test_resume_rejects_saved_dirty_build_regardless_of_current_dirty_state(self):
         git_status = ("git", "status", "--porcelain", "--untracked-files=no")
@@ -609,6 +673,7 @@ class ReportTest(unittest.TestCase):
                 ((*facts, "gpu", "render_nodes", "/dev/dri/renderD128", "device_path"), []),
                 ((*facts, "preflight"), ["invalid"]),
                 ((*facts, "preflight_summary", "PASS"), False),
+                ((*facts, "capabilities", "pipewire"), "PASS"),
                 ((*outcome, "status"), "passed"),
                 ((*outcome, "screenshots"), [43]),
                 ((*outcome, "identity", "backend"), [{}]),
@@ -1353,7 +1418,6 @@ class HardwareHelpersTest(unittest.TestCase):
                 ctx.directory = Path(root)
                 (ctx.directory / "layout-hotplug.json").write_text("{}")
                 ctx.runner = Mock()
-                ctx.runner.process.return_value = nullcontext()
                 ctx.adb.return_value = subprocess.CompletedProcess([], 0, b"")
                 logs = {}
                 active = None
@@ -1374,6 +1438,10 @@ class HardwareHelpersTest(unittest.TestCase):
 
                 def read(log):
                     return logs[log]
+
+                def process(_command, log):
+                    logs[log] = "inputwatch: attached to Meta-1\n"
+                    return nullcontext()
 
                 def answer(message):
                     prompts.append(message)
@@ -1399,6 +1467,7 @@ class HardwareHelpersTest(unittest.TestCase):
                     return f"I tabdisplay: connected: 1920x1080 {codec}\nI tabdisplay: decoder vendor.decoder (tuned)\n"
 
                 ctx.daemon.side_effect = daemon
+                ctx.runner.process.side_effect = process
                 ctx.ready.side_effect = ctx.judge.side_effect = answer
                 ctx.wait.side_effect = wait
                 ctx.request_frame.side_effect = request_frame
@@ -1541,11 +1610,39 @@ class HardwareHelpersTest(unittest.TestCase):
         self.assertEqual(hw.select_serial(runner, "second"), "second")
 
     def test_failed_preflight_json_is_still_a_machine_fact(self):
-        runner = FakeRunner({(hw.PYTHON, "host/preflight.py", "--json"):
-                             (1, b'[{"name":"Test","status":"FAIL"}]')})
+        payload = {"checks": [{"name": "Test", "status": "FAIL", "detail": "", "hint": ""}],
+                   "capabilities": dict.fromkeys(hw.CAPABILITY_KEYS, False)}
+        runner = FakeRunner({(hw.PYTHON, "host/preflight.py", "--hardware-json"):
+                             (1, json.dumps(payload).encode())})
         facts = hw.machine_facts(runner, None)
         self.assertEqual(facts["preflight_summary"], {"PASS": 0, "WARN": 0, "FAIL": 1})
         self.assertIsNone(facts["tablet"])
+
+    def test_input_mapping_requires_observer_attachment_before_asking_operator(self):
+        for missing in ({"startup", "late"}, {"late"}, set()):
+            with self.subTest(missing=missing), TemporaryDirectory() as root:
+                ctx = Mock(spec=hw.CheckSession)
+                ctx.directory = Path(root)
+                ctx.daemon.side_effect = lambda branch, **_: nullcontext(ctx.directory / f"{branch}.log")
+                (ctx.directory / "late.log").write_text("touch and pen devices created")
+                ctx.runner = Mock()
+                ctx.judge.return_value = ("pass", "yes")
+
+                def process(_args, log):
+                    branch = log.stem.split("-")[0]
+                    log.write_text("no monitor matched 'meta'\n" if branch in missing
+                                   else "inputwatch: attached to Meta-1\n")
+                    return nullcontext()
+
+                ctx.runner.process.side_effect = process
+                with patch.object(hw, "wait_connected_stream", return_value="1"), patch.object(hw, "verify_stream"):
+                    if missing:
+                        with self.assertRaisesRegex(OSError, "Input observer did not attach"):
+                            hw.check_input(ctx)
+                        ctx.judge.assert_not_called()
+                    else:
+                        self.assertEqual(hw.check_input(ctx), ("pass", "yes"))
+                        ctx.judge.assert_called_once()
 
     def test_wire_framing_and_padded_boundary(self):
         kind, hello = hw.read_record(BytesIO(hw.hello(version=4)))

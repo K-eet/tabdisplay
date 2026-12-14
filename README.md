@@ -144,8 +144,10 @@ check exits with status 1.
 Resume checks that saved passes and their evidence files are intact and match
 the recorded run, guarding against stale, partial, corrupted, or mismatched
 reports. It does not authenticate a deliberately forged report. If the same
-tablet's model or Android version changes, tablet checks must pass again;
-their earlier attempts remain in the report.
+tablet's model, Android release, or API level changes, tablet checks must
+pass again. A change in a probed host capability makes only dependent checks
+pending. Earlier attempts remain in the report. Resume does not fingerprint
+tablet geometry, codec support, ABI, or an APK's installed version.
 
 The motion check measures VAAPI and x264 separately: FPS, ACKs per second,
 CPU use for `tdcap` and `tabdisplayd` (100% = one CPU core; validation checks

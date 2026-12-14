@@ -28,7 +28,7 @@ from typing import Callable
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
-from host.preflight import adb_device_rows, authorized_usb_device
+from host.preflight import CAPABILITY_KEYS, adb_device_rows, authorized_usb_device
 
 PYTHON = "/usr/bin/python3"
 PORT = 7070
@@ -46,6 +46,8 @@ CAPTURE_FORMAT = r"tdcap: format .*"
 CAPTURE_COUNT = r"tdcap: captured [1-9]\d* dropped "
 STALL_TIMEOUT = r"send failed: .*?(?:Resource temporarily unavailable|timed out)"
 COMMAND_OK = r"(?m)^hwcheck: command exit 0$"
+INPUT_ATTACHED = r"(?im:^inputwatch: attached to [^\n]*meta[^\n]*$)"
+INPUT_MISSING = r"(?im:^no monitor matched\b)"
 CHARGER_API = "34"
 CHARGER_CHECK = "charger-disconnect-api34"
 MOTION_WINDOW = "hwcheck: motion window "
@@ -168,6 +170,7 @@ class CheckOutcome:
     identity: dict = field(default_factory=dict)
     attempts: list[dict] = field(default_factory=list)
     tablet: dict | None = None
+    capabilities: dict = field(default_factory=dict)
     stream_evidence: list[dict] = field(default_factory=list)
     log_observations: list[dict] = field(default_factory=list)
     evidence_sha256: str | None = None
@@ -227,19 +230,28 @@ def android_api(value):
 
 
 TABLET_SCHEMA = optional(dict(serial=str, model=optional(str), release=optional(str), api=optional(android_api)))
+CAPABILITY_SCHEMA = dict.fromkeys(CAPABILITY_KEYS, optional(bool))
 FACTS_SCHEMA = dict(
     hostname=str, os=str, kernel=str, cpu=str, gpu=validate_gpu, encoder_backend=[str],
     gnome_shell=optional(str), session_type=optional(str), git_branch=optional(str),
     git_commit=optional(str), git_dirty=optional(bool), tablet=TABLET_SCHEMA,
     preflight=[dict(name=str, status=one_of("PASS", "WARN", "FAIL"), detail=str, hint=str)],
     preflight_summary={"PASS": int, "WARN": int, "FAIL": int},
+    capabilities=CAPABILITY_SCHEMA,
 )
+
+
+def validate_attempt_capabilities(value):
+    validate_report_value(value, {key: CAPABILITY_SCHEMA[key] for key in value})
+
+
 ATTEMPT_SCHEMA = dict(
     status=one_of("pass", "fail", "skip"), detail=str, note=str, artifacts=[str], screenshots=[str],
     tablet_stats=[stats_for("tablet")], synthetic_stats=[stats_for("fakeclient")],
     measurements=validate_measurements,
     identity=dict(host=str, gpu=validate_gpu, commit=optional(str), tablet_serial=optional(str), backend=[str]),
     tablet=TABLET_SCHEMA,
+    capabilities=validate_attempt_capabilities,
     stream_evidence=[dict(log=str, peer=str, start=int, end=int, cutoff=int, frames=int)],
     log_observations=[dict(log=str, length=int, sha256=str)],
     evidence_sha256=optional(str),
@@ -316,6 +328,7 @@ class CheckSpec:
     benchmark: bool = False
     backends: tuple[str, ...] = ()
     fresh_streams: tuple[tuple[str, int], ...] = ()
+    capabilities: tuple[str, ...] = ()
 
 
 def attempt_snapshot(outcome):
@@ -335,6 +348,8 @@ def validate_saved_outcomes(outcomes, facts, root):
         if not outcome["attempts"] or outcome["attempts"][-1] != attempt:
             raise ValueError("outcome does not match its latest attempt")
         for attempt in outcome["attempts"]:
+            if set(attempt["capabilities"]) != set(spec.capabilities):
+                raise ValueError("attempt is missing required capability facts")
             if attempt["status"] == "pass":
                 validate_saved_pass(spec, attempt, facts, identity, root)
 
@@ -498,9 +513,15 @@ def requested_checks(only, first):
 
 def current_statuses(outcomes, facts):
     tablet = facts.get("tablet")
-    tablet_checks = {spec.id for spec in CHECKS if spec.requires_tablet}
+    specs = {spec.id: spec for spec in CHECKS}
     return {item.id: item.status for item in outcomes
-            if item.id not in tablet_checks or item.tablet == tablet}
+            if (not specs[item.id].requires_tablet or item.tablet == tablet)
+            and item.capabilities == check_capabilities(specs[item.id], facts)}
+
+
+def check_capabilities(spec, facts):
+    capabilities = facts.get("capabilities", {})
+    return {key: capabilities.get(key) for key in spec.capabilities}
 
 
 def selected_checks(only, first, outcomes, facts):
@@ -582,11 +603,7 @@ def machine_facts(runner, serial):
         os_name = platform.freedesktop_os_release().get("PRETTY_NAME", platform.system())
     except OSError:
         os_name = platform.system()
-    try:
-        result = runner.command(PYTHON, "host/preflight.py", "--json", timeout=60)
-        checks = json.loads(text_output(result))
-    except (OSError, ValueError, subprocess.TimeoutExpired):
-        checks = []
+    checks, capabilities = preflight_facts(runner)
     git_status = fact(runner, "git", "status", "--porcelain", "--untracked-files=no")
     return {
         "hostname": platform.node(),
@@ -601,11 +618,22 @@ def machine_facts(runner, serial):
         "git_commit": fact(runner, "git", "rev-parse", "HEAD"),
         "git_dirty": bool(git_status) if git_status is not None else None,
         "preflight": checks,
+        "capabilities": capabilities,
         "preflight_summary": {s: sum(c["status"] == s for c in checks) for s in ("PASS", "WARN", "FAIL")},
         "tablet": {"serial": serial, **{key: fact(runner, *adb_args(serial, "shell", "getprop", prop))
                    for key, prop in (("model", "ro.product.model"), ("release", "ro.build.version.release"),
                                      ("api", "ro.build.version.sdk"))}} if serial else None,
     }
+
+
+def preflight_facts(runner):
+    try:
+        result = runner.command(PYTHON, "host/preflight.py", "--hardware-json", timeout=60)
+        payload = json.loads(text_output(result))
+        require_report_fields(payload, checks=FACTS_SCHEMA["preflight"], capabilities=CAPABILITY_SCHEMA)
+        return payload["checks"], payload["capabilities"]
+    except (OSError, KeyError, TypeError, ValueError, subprocess.TimeoutExpired):
+        return [], dict.fromkeys(CAPABILITY_KEYS)
 
 
 def gpu_facts(runner):
@@ -1123,6 +1151,11 @@ def named_log(logs, label):
     return text
 
 
+def require_input_observer(text, label):
+    require(re.search(INPUT_ATTACHED, text) and not re.search(INPUT_MISSING, text),
+            f"Input observer did not attach to the tablet monitor; see {label}")
+
+
 KEYFRAME_LOG = (COMMAND_OK, KEYFRAME_RECEIVED)
 LOG_CONDITIONS = {
     "repeated-eof": {"daemon.log": ("holding its body read", ACK_STATS),
@@ -1163,6 +1196,10 @@ def verify_log_conditions(spec, attempt, logs):
     for label, patterns in LOG_CONDITIONS.get(spec.id, {}).items():
         text = named_log(logs, label)
         require(all(re.search(pattern, text) for pattern in patterns), f"Missing pass evidence in {label}")
+    if spec.id == "input-mapping":
+        for branch in ("startup", "late"):
+            label = f"{branch}-inputwatch.log"
+            require_input_observer(named_log(logs, label), label)
     if spec.id == "clean-shutdown":
         text = named_log(logs, "daemon.log")
         started = re.search(r"starting .*tdcap --node (\d+) ", text)
@@ -1525,10 +1562,13 @@ def check_input(ctx):
                     ctx.ready("The startup deadline was forced. Apply a display arrangement change to trigger MonitorsChanged.")
                     verify_stream(ctx, log, peer)
             ctx.wait(log, "touch and pen devices created")
-            with ctx.runner.process([PYTHON, "bench/inputwatch.py", "meta"],
-                                    ctx.directory / f"{branch}-inputwatch.log"):
+            observer = ctx.directory / f"{branch}-inputwatch.log"
+            with ctx.runner.process([PYTHON, "bench/inputwatch.py", "meta"], observer) as process:
+                ctx.wait(observer, f"{INPUT_ATTACHED}|{INPUT_MISSING}", process=process)
+                require_input_observer(read_log(observer), observer.name)
                 ctx.ready(f"{branch.capitalize()} mapping: tap all four tablet corners, then draw with the pen.")
                 verify_stream(ctx, log, peer)
+                require_input_observer(read_log(observer), observer.name)
     return ctx.judge("Did touch and pen land on the tablet in both startup and deferred cases?")
 
 
@@ -1879,53 +1919,75 @@ def check_hevc_refusal(ctx):
 CAPTURE = "Laptop — capture helper (GNOME and VAAPI)"
 DAEMON = "Laptop and tablet — daemon"
 TABLET = "Tablet — Android app and wire v5"
+MEDIA = ("desktop_wayland", "pipewire", "python_gi")
+AUTO_H264 = (*MEDIA, "vaapi_h264", "x264")
 CHECKS = (
     CheckSpec(1, "repeated-eof", CAPTURE, "Repeated EOF, idle and mid-write", check_repeated_eof,
-              logs=("daemon.log", "idle-peer-1.log", "idle-peer-2.log", "recovery-peer.log")),
+              logs=("daemon.log", "idle-peer-1.log", "idle-peer-2.log", "recovery-peer.log"),
+              capabilities=(*AUTO_H264, "gtk4")),
     CheckSpec(2, "clean-shutdown", CAPTURE, "Clean shutdown without leftover process or node", check_clean_shutdown,
-              logs=("daemon.log", "peer.log", "tdcap-processes.log", "pipewire-nodes.log")),
+              logs=("daemon.log", "peer.log", "tdcap-processes.log", "pipewire-nodes.log"),
+              capabilities=AUTO_H264),
     CheckSpec(3, "codecs-dmabuf", CAPTURE, "H.264 and HEVC encoding and DMA-BUF", check_codecs_dmabuf,
-              logs=("h264.log", "hevc.log", "h264-peer.log", "hevc-peer.log"), backends=("vaapi",)),
+              logs=("h264.log", "hevc.log", "h264-peer.log", "hevc-peer.log"), backends=("vaapi",),
+              capabilities=(*MEDIA, "vaapi_h264", "vaapi_hevc")),
     CheckSpec(4, "cursor-metadata", CAPTURE, "Overlay and embedded cursor alpha, hotspot, visibility, and hidden reconnect",
               check_cursor, requires_tablet=True, logs=("overlay.log", "embedded.log"),
-              fresh_streams=(("overlay.log", 2), ("embedded.log", 2))),
+              fresh_streams=(("overlay.log", 2), ("embedded.log", 2)),
+              capabilities=(*AUTO_H264, "xwayland")),
     CheckSpec(5, "reconnect-resize", DAEMON, "Same-size and changed-size reconnect", check_reconnect,
               requires_tablet=True, logs=("daemon.log", "changed-size.log", "original-size-peer.log",
-                                          "changed-size-peer.log", "tablet-recovery.log")),
+                                          "changed-size-peer.log", "tablet-recovery.log"),
+              capabilities=AUTO_H264),
     CheckSpec(6, "idle-and-stalled-write", DAEMON, "Idle connection and stalled-write timeout", check_idle_stall,
               requires_tablet=True, logs=("idle.log", "stall.log", "stalled-write-recovery.log"),
-              fresh_streams=(("idle.log", 1),)),
+              fresh_streams=(("idle.log", 1),),
+              capabilities=AUTO_H264),
     CheckSpec(7, "hotplug-layout", DAEMON, "Monitor hotplug and layout restore", check_hotplug,
-              requires_tablet=True, logs=("daemon.log", "saved-layout.json"), fresh_streams=(("daemon.log", 1),)),
+              requires_tablet=True, logs=("daemon.log", "saved-layout.json"), fresh_streams=(("daemon.log", 1),),
+              capabilities=AUTO_H264),
     CheckSpec(8, "input-mapping", DAEMON, "Startup and late touch and pen mapping", check_input,
               requires_tablet=True, logs=("startup.log", "late.log", "startup-inputwatch.log", "late-inputwatch.log"),
-              fresh_streams=(("startup.log", 1), ("late.log", 1))),
+              fresh_streams=(("startup.log", 1), ("late.log", 1)),
+              capabilities=(*AUTO_H264, "gtk4", "uinput")),
     CheckSpec(9, "adb-reverse-recovery", DAEMON, "ADB reverse after USB unplug and replug", check_reverse,
-              requires_tablet=True, logs=("daemon.log", "reverse-list.log")),
+              requires_tablet=True, logs=("daemon.log", "reverse-list.log"),
+              capabilities=AUTO_H264),
     CheckSpec(10, "idle-refinement-rc", DAEMON, "VBR and CBR idle refinement", check_refinement,
-              requires_tablet=True, logs=("vbr.log", "cbr.log"), fresh_streams=(("vbr.log", 1), ("cbr.log", 1))),
+              requires_tablet=True, logs=("vbr.log", "cbr.log"), fresh_streams=(("vbr.log", 1), ("cbr.log", 1)),
+              capabilities=AUTO_H264),
     CheckSpec(11, "build-install-together", TABLET, "Build and install daemon and APK together (prerequisite; runs first)",
-              check_install, requires_tablet=True, logs=("host-build.log", "apk-build.log", "apk-install.log", "daemon.log")),
+              check_install, requires_tablet=True, logs=("host-build.log", "apk-build.log", "apk-install.log", "daemon.log"),
+              capabilities=(*AUTO_H264, "host_build", "android_build")),
     CheckSpec(12, "version-mismatch", TABLET, "Both v4/v5 version mismatches", check_versions,
-              requires_tablet=True, logs=("daemon.log", "v5-recovery.log", "v4-rejection.log", "v5-android-recovery.log")),
+              requires_tablet=True, logs=("daemon.log", "v5-recovery.log", "v4-rejection.log", "v5-android-recovery.log"),
+              capabilities=AUTO_H264),
     CheckSpec(13, "pointer-placement", TABLET, "Pointer after resize, surface recreation, and reconnect", check_pointer,
               requires_tablet=True, logs=("daemon.log",), screenshots=("resize.png", "surface-recreation.png", "reconnect.png"),
-              fresh_streams=(("daemon.log", 4),)),
+              fresh_streams=(("daemon.log", 4),),
+              capabilities=AUTO_H264),
     CheckSpec(14, "tablet-decode-codecs", TABLET, "H.264, HEVC, and low-latency decoding", check_tablet_codecs,
-              requires_tablet=True, logs=("h264.log", "hevc.log", "h264-logcat.log", "hevc-logcat.log")),
+              requires_tablet=True, logs=("h264.log", "hevc.log", "h264-logcat.log", "hevc-logcat.log"),
+              capabilities=(*AUTO_H264, "vaapi_hevc")),
     CheckSpec(15, "decoder-buffer-limit", TABLET, "8 MiB input and over-limit recovery", check_decoder_limit,
-              requires_tablet=True, logs=("source-keyframe.log", "decoder-limit-logcat.log")),
+              requires_tablet=True, logs=("source-keyframe.log", "decoder-limit-logcat.log"),
+              capabilities=AUTO_H264),
     CheckSpec(16, CHARGER_CHECK, TABLET, "Charger disconnect on API 34", check_charger,
-              requires_tablet=True, logs=("daemon.log", "android-api.log", "charger-logcat.log")),
+              requires_tablet=True, logs=("daemon.log", "android-api.log", "charger-logcat.log"),
+              capabilities=AUTO_H264),
     CheckSpec(17, "motion-benchmark", "All", "VAAPI baseline and x264 motion comparison: fps, ACK latency, and CPU",
-              check_motion, requires_tablet=True, logs=("vaapi.log", "x264.log"), benchmark=True, backends=("vaapi", "x264")),
+              check_motion, requires_tablet=True, logs=("vaapi.log", "x264.log"), benchmark=True, backends=("vaapi", "x264"),
+              capabilities=(*AUTO_H264, "gtk4")),
     CheckSpec(18, "shm-x264", "Encoder and peer compatibility", "Mutter shared-memory capture with x264", check_shm_x264,
-              requires_tablet=True, logs=("shm-x264.log",), backends=("x264",)),
+              requires_tablet=True, logs=("shm-x264.log",), backends=("x264",),
+              capabilities=(*MEDIA, "x264")),
     CheckSpec(19, "forced-x264", "Encoder and peer compatibility", "Forced x264 stream decoded on the tablet", check_forced_x264,
               requires_tablet=True, logs=("forced-x264.log",), backends=("x264",),
-              fresh_streams=(("forced-x264.log", 1),)),
+              fresh_streams=(("forced-x264.log", 1),),
+              capabilities=(*MEDIA, "x264")),
     CheckSpec(20, "hevc-refusal", "Encoder and peer compatibility", "HEVC-only peer refused without interrupting the existing tablet",
-              check_hevc_refusal, requires_tablet=True, logs=("hevc-refusal.log",), backends=("x264",)),
+              check_hevc_refusal, requires_tablet=True, logs=("hevc-refusal.log",), backends=("x264",),
+              capabilities=(*MEDIA, "x264")),
 )
 
 
@@ -1957,7 +2019,8 @@ def run_check(ctx):
         [str(path.relative_to(ctx.directory.parent)) for path in files
          if path.name != "hold-pipe" and (status != "pass" or path.stat().st_size)],
         ctx.screenshots, samples["tablet"], samples["fakeclient"], ctx.measurements, identity,
-        tablet=facts["tablet"], stream_evidence=ctx.stream_evidence, log_observations=ctx.log_observations,
+        tablet=facts["tablet"], capabilities=check_capabilities(ctx.spec, facts),
+        stream_evidence=ctx.stream_evidence, log_observations=ctx.log_observations,
     )
 
 

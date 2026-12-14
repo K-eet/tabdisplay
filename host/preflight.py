@@ -34,6 +34,7 @@ class CheckResult:
     status: Status
     detail: str
     hint: str = ""
+    capabilities: dict[str, bool] | None = None
 
 
 class SystemProbe:
@@ -198,6 +199,8 @@ def vaapi_codecs(output: str) -> list[str]:
 
 def check_encoder(probe: SystemProbe) -> CheckResult:
     name = "Video encoder"
+    software = probe.avcodec_has_encoder("libx264")
+    capabilities = {"vaapi_h264": False, "vaapi_hevc": False, "x264": software}
     nodes = probe.glob(RENDER_NODES)
     if not nodes:
         unavailable = "No DRM render nodes found."
@@ -213,17 +216,18 @@ def check_encoder(probe: SystemProbe) -> CheckResult:
                 if node != DEFAULT_RENDER_NODE:
                     unavailable = f"{detail} tdcap uses {DEFAULT_RENDER_NODE}."
                     break
+                capabilities.update(vaapi_h264="H.264" in codecs, vaapi_hevc="HEVC" in codecs)
                 if "H.264" in codecs:
-                    return CheckResult(name, Status.PASS, detail)
-                fallback = ("tdcap can fall back to libx264 for H.264." if probe.avcodec_has_encoder("libx264")
+                    return CheckResult(name, Status.PASS, detail, capabilities=capabilities)
+                fallback = ("tdcap can fall back to libx264 for H.264." if software
                             else "Default H.264 needs VAAPI H.264 or libavcodec with libx264.")
-                return CheckResult(name, Status.WARN, detail, f"Select --codec hevc for HEVC. {fallback}")
-    if probe.avcodec_has_encoder("libx264"):
+                return CheckResult(name, Status.WARN, detail, f"Select --codec hevc for HEVC. {fallback}", capabilities)
+    if software:
         return CheckResult(name, Status.WARN, f"{unavailable} libavcodec provides libx264.",
                            "tdcap can fall back to H.264 software encoding with higher CPU use. "
-                           "HEVC needs VAAPI, which is also recommended for 60 fps.")
+                           "HEVC needs VAAPI, which is also recommended for 60 fps.", capabilities)
     return CheckResult(name, Status.FAIL, f"{unavailable} libx264 was not found in tdcap's libavcodec.",
-                       "Install vainfo and a VAAPI encode driver, or libavcodec with libx264 for H.264.")
+                       "Install vainfo and a VAAPI encode driver, or libavcodec with libx264 for H.264.", capabilities)
 
 
 def adb_device_rows(output):
@@ -372,13 +376,38 @@ def print_report(results: list[CheckResult]) -> None:
     print(f"\nSummary: {passed} passed, {warnings} warnings, {failed} failed.")
 
 
+CAPABILITY_CHECKS = {
+    "desktop_wayland": ("Desktop / compositor",),
+    "pipewire": ("PipeWire",),
+    "python_gi": ("Python GI",),
+    "xwayland": ("Xwayland", "X11 runtime libraries"),
+    "gtk4": ("GTK 4 (optional)",),
+    "uinput": ("Touch / pen input",),
+    "host_build": ("Host build tools", "Host build libraries"),
+    "android_build": ("JDK 17 (optional)", "Android SDK (optional)"),
+}
+CAPABILITY_KEYS = (*CAPABILITY_CHECKS, "vaapi_h264", "vaapi_hevc", "x264")
+
+
+def hardware_capabilities(results):
+    statuses = {result.name: result.status for result in results}
+    capabilities = {key: all(statuses.get(name) == Status.PASS for name in names)
+                    for key, names in CAPABILITY_CHECKS.items()}
+    encoder = next(result.capabilities for result in results if result.name == "Video encoder")
+    return {**capabilities, **encoder}
+
+
 def main(argv: list[str] | None = None, probe: SystemProbe | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--json", action="store_true", help="Output a JSON array of check results.")
+    formats = parser.add_mutually_exclusive_group()
+    formats.add_argument("--json", action="store_true", help="Output a JSON array of check results.")
+    formats.add_argument("--hardware-json", action="store_true", help="Output check results and stable hardware capabilities.")
     args = parser.parse_args(argv)
     results = run_checks(probe if probe is not None else SystemProbe())
-    if args.json:
-        print(json.dumps([asdict(result) for result in results], indent=2))
+    if args.json or args.hardware_json:
+        checks = [{key: value for key, value in asdict(result).items() if key != "capabilities"} for result in results]
+        print(json.dumps({"checks": checks, "capabilities": hardware_capabilities(results)}
+                         if args.hardware_json else checks, indent=2))
     else:
         print_report(results)
     return int(any(result.status == Status.FAIL for result in results))
