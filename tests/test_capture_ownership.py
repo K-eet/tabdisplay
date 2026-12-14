@@ -1,10 +1,10 @@
 """Record ownership across capture replacement and same-capture reconnect."""
-import io
 from pathlib import Path
 import struct
 import sys
 import threading
 import unittest
+from tempfile import TemporaryFile
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "host"))
@@ -43,7 +43,11 @@ class CaptureOwnershipTest(unittest.TestCase):
         retired = td.Capture(daemon.bus, daemon.args, 1280, 800, daemon.layout,
                              dispatch, daemon.on_capture_exit, codec="h264")
         keyframe = td.pack_msg("V", struct.pack("<QIBQ", 0, 0, 1, 0))
-        retired.proc = Mock(stdout=io.BytesIO(td.pack_msg("E", b"2:x264") + keyframe))
+        stdout = TemporaryFile(buffering=0)
+        self.addCleanup(stdout.close)
+        stdout.write(td.pack_msg("E", b"2:x264") + keyframe)
+        stdout.seek(0)
+        retired.proc = Mock(stdout=stdout)
         daemon.capture, daemon.client = retired, Mock()
         pump = threading.Thread(target=retired._pump, daemon=True)
         pump.start()

@@ -744,7 +744,7 @@ static void on_process(void *data)
     if (held) pw_stream_queue_buffer(stream, held);
     held = NULL;
     uint64_t now = now_us();
-    /* Mutter supplies the producer's CLOCK_MONOTONIC time in nanoseconds.
+    /* Only Mutter is verified to supply CLOCK_MONOTONIC producer timestamps.
      * A local arrival time cannot establish when an unstamped buffer was made. */
     uint64_t captured_us = pts > 0 ? (uint64_t)pts / SPA_NSEC_PER_USEC : 0;
     if (captured_us > now) captured_us = 0;

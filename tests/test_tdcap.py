@@ -5,12 +5,39 @@ from pathlib import Path
 import shlex
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
 
 ROOT = Path(__file__).resolve().parents[1]
 PKGS = ("libpipewire-0.3", "libavcodec", "libavfilter", "libavutil", "libdrm")
+
+
+class ReadCaptureTest(unittest.TestCase):
+    def test_readcap_times_out_before_opening_dump_on_silent_or_partial_handshake(self):
+        preamble = b"E\x06\x00\x00\x00" b"2:x264"
+        script = ("import runpy, sys; from pathlib import Path; "
+                  "sys.path.insert(0, str(Path(sys.argv[1]).resolve().parents[1] / 'host')); "
+                  "import capturepipe; capturepipe.HANDSHAKE_TIMEOUT_S = 0.25; "
+                  "sys.argv.pop(0); runpy.run_path(sys.argv[0], run_name='__main__')")
+        for prefix in (b"", preamble[:2], preamble[:-1]):
+            with self.subTest(prefix=prefix), tempfile.TemporaryDirectory() as root:
+                dump = Path(root) / "dump.h264"
+                with subprocess.Popen(
+                    [sys.executable, "-c", script, ROOT / "bench/readcap.py", dump],
+                    stdin=subprocess.PIPE, stderr=subprocess.PIPE,
+                ) as reader:
+                    try:
+                        reader.stdin.write(prefix)
+                        reader.stdin.flush()
+                        self.assertEqual(reader.wait(timeout=3), 1)
+                        self.assertIn(b"timed out waiting for tdcap capture pipe version 2 handshake",
+                                      reader.stderr.read())
+                        self.assertFalse(dump.exists())
+                    finally:
+                        if reader.returncode is None:
+                            reader.kill()
 
 
 class CaptureTest(unittest.TestCase):

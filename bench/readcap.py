@@ -6,11 +6,18 @@
 import struct
 import sys
 import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "host"))
+from capturepipe import CAPTURE_PIPE_VERSION, read_capture_backend
 
 inp = sys.stdin.buffer
-head = inp.read(5)
-if head not in (b"E\x06\x00\x00\x00", b"E\x07\x00\x00\x00") or inp.read(head[1]) not in (b"2:x264", b"2:vaapi"):
-    sys.exit("incompatible tdcap stream (expected capture pipe version 2)")
+try:
+    read_capture_backend(inp)
+except TimeoutError:
+    sys.exit(f"timed out waiting for tdcap capture pipe version {CAPTURE_PIPE_VERSION} handshake")
+except (EOFError, ValueError):
+    sys.exit(f"incompatible tdcap stream (expected capture pipe version {CAPTURE_PIPE_VERSION})")
 dump = open(sys.argv[1], "wb") if len(sys.argv) > 1 else None
 n = size = 0
 spent = []

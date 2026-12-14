@@ -524,6 +524,9 @@ class HeldVideoPipe:
         self.capacity = fcntl.fcntl(pipe, fcntl.F_GETPIPE_SZ)
         self.held = False
 
+    def fileno(self):
+        return self.pipe.fileno()
+
     def read(self, size):
         if self.held:
             self.release.wait()

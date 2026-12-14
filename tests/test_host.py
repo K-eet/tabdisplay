@@ -1,5 +1,6 @@
 """Tests for host/tabdisplayd.py that need neither a tablet nor mutter."""
 import os
+import signal
 import socket
 import struct
 import subprocess
@@ -7,13 +8,14 @@ import sys
 import threading
 import unittest
 from contextlib import contextmanager, redirect_stderr
-from io import BytesIO, StringIO
-from tempfile import TemporaryDirectory
+from io import StringIO
+from tempfile import TemporaryDirectory, TemporaryFile
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "host"))
 import tabdisplayd as td  # noqa: E402
+import capturepipe  # noqa: E402
 
 
 def hello(version=td.VERSION, width=2560, height=1600, dpi=244, codecs=3,
@@ -210,6 +212,13 @@ class LayoutKeyTest(unittest.TestCase):
 
 
 class DaemonTest(unittest.TestCase):
+    def capture_stdout(self, data):
+        stream = TemporaryFile(buffering=0)
+        self.addCleanup(stream.close)
+        stream.write(data)
+        stream.seek(0)
+        return stream
+
     @contextmanager
     def capture_handshake(self, args, *procs):
         bus = Mock()
@@ -267,7 +276,7 @@ class DaemonTest(unittest.TestCase):
 
     def test_daemon_requires_a_versioned_capture_helper_and_reports_early_exit(self):
         args = td.build_parser().parse_args(["--no-input"])
-        proc = Mock(stdout=BytesIO(), **{"wait.return_value": 1})
+        proc = Mock(stdout=self.capture_stdout(b""), **{"wait.return_value": 1})
         with self.capture_handshake(args, proc) as (daemon, connect, popen):
             connect(3, 0)
             self.assertEqual(popen.call_args.args[0][-2:], ["--pipe-version", "2"])
@@ -283,7 +292,7 @@ class DaemonTest(unittest.TestCase):
         for stream in streams:
             with self.subTest(stream=stream):
                 capture = td.Capture(None, None, 128, 96, None, Mock(), Mock(), codec="h264")
-                child = Mock(stdout=BytesIO(stream))
+                child = Mock(stdout=self.capture_stdout(stream))
                 child.wait.side_effect = lambda: -9 if child.kill.called else self.fail("waited for a live helper")
                 capture.proc = child
                 with self.assertLogs("tabdisplay", "ERROR") as logs:
@@ -292,6 +301,42 @@ class DaemonTest(unittest.TestCase):
                 child.kill.assert_called_once_with()
                 capture.on_record.assert_not_called()
                 capture.on_exit.assert_called_once_with(capture)
+
+    def test_capture_pump_times_out_kills_and_reaps_silent_or_partial_helper(self):
+        preamble = td.pack_msg("E", b"2:x264")
+        for prefix in (b"", preamble[:2], preamble[:-1]):
+            with self.subTest(prefix=prefix), subprocess.Popen(
+                [sys.executable, "-c", "import os, sys; os.write(1, bytes.fromhex(sys.argv[1])); sys.stdin.buffer.read()",
+                 prefix.hex()], stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0,
+            ) as child:
+                capture = td.Capture(None, None, 128, 96, None, Mock(), Mock(), codec="h264")
+                capture.proc = child
+                worker = threading.Thread(target=capture._pump, daemon=True)
+                try:
+                    with patch.object(capturepipe, "HANDSHAKE_TIMEOUT_S", 0.25), \
+                            self.assertLogs("tabdisplay", "ERROR") as logs:
+                        worker.start()
+                        worker.join(3)
+                        self.assertFalse(worker.is_alive(), "capture pump did not enforce a handshake deadline")
+                    self.assertIn("timed out waiting for tdcap capture pipe version 2 handshake", "\n".join(logs.output))
+                    self.assertEqual(child.returncode, -signal.SIGKILL)
+                    capture.on_record.assert_not_called()
+                    capture.on_exit.assert_called_once_with(capture)
+                finally:
+                    if child.returncode is None:
+                        child.kill()
+                    worker.join(3)
+
+    def test_capture_handshake_shares_one_deadline_across_header_and_body(self):
+        stream = Mock()
+        stream.fileno.return_value = 3
+        with patch.object(capturepipe, "HANDSHAKE_TIMEOUT_S", 10), \
+                patch.object(capturepipe.time, "monotonic", side_effect=[100, 100, 104, 107]), \
+                patch.object(capturepipe.select, "select", side_effect=[([3], [], []), ([3], [], []), ([], [], [])]) as ready, \
+                patch.object(capturepipe.os, "read", side_effect=[b"E\x06", b"\0\0\0"]):
+            with self.assertRaises(TimeoutError):
+                capturepipe.read_capture_backend(stream)
+        self.assertEqual([call.args[3] for call in ready.call_args_list], [10, 6, 3])
 
     def test_forced_x264_starts_h264_when_tablet_offers_both_codecs(self):
         args = td.build_parser().parse_args(["--no-input", "--encoder", "x264"])
@@ -485,7 +530,7 @@ class DaemonTest(unittest.TestCase):
         daemon.capture_times[200] = 150
         capture = td.Capture(daemon.bus, args, 2560, 1600, daemon.layout,
                              daemon.on_record, Mock(), codec="h264")
-        capture.proc = Mock(stdout=BytesIO(td.pack_msg("E", b"2:x264") + b"".join(frames)))
+        capture.proc = Mock(stdout=self.capture_stdout(td.pack_msg("E", b"2:x264") + b"".join(frames)))
         capture.proc.wait.return_value = 0
         daemon.capture = capture
 

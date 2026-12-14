@@ -47,6 +47,7 @@ import time
 from gi.repository import Gio, GLib
 
 import inputdev
+from capturepipe import CAPTURE_PIPE_VERSION, read_capture_backend
 from scrub import Scrubber
 
 VERSION = 5
@@ -63,8 +64,6 @@ log = logging.getLogger("tabdisplay")
 DEBUG = bool(os.environ.get("TABDISPLAY_DEBUG"))
 CODEC_IDS = {"h264": 0, "hevc": 1}
 CAPTURE_VIDEO = struct.Struct("<QIBQ")
-CAPTURE_PIPE_VERSION = "2"
-CAPTURE_PIPE_PREFIX = CAPTURE_PIPE_VERSION.encode("ascii") + b":"
 
 
 def recv_exact(sock, n):
@@ -375,6 +374,9 @@ class Capture:
         out = self.proc.stdout
         version_seen = False
         try:
+            backend = read_capture_backend(out)
+            version_seen = True
+            self.on_record(self, pack_msg("E", backend)[:5], backend)
             while True:
                 head = out.read(5)
                 if not head:
@@ -385,22 +387,13 @@ class Capture:
                         raise EOFError
                     head += more
                 length = struct.unpack("<I", head[1:])[0]
-                if not version_seen and (head[:1] != b"E" or length not in
-                                         (len(CAPTURE_PIPE_PREFIX) + 4, len(CAPTURE_PIPE_PREFIX) + 5)):
-                    raise ValueError
                 body = bytearray()
                 while len(body) < length:
                     chunk = out.read(length - len(body))
                     if not chunk:
                         raise EOFError
                     body += chunk
-                if not version_seen:
-                    backend = bytes(body[len(CAPTURE_PIPE_PREFIX):])
-                    if not body.startswith(CAPTURE_PIPE_PREFIX) or backend not in (b"vaapi", b"x264"):
-                        raise ValueError
-                    version_seen = True
-                    self.on_record(self, b"E" + struct.pack("<I", len(backend)), backend)
-                elif head[:1] == b"V":
+                if head[:1] == b"V":
                     if len(body) < CAPTURE_VIDEO.size:
                         raise ValueError("short video record from tdcap")
                     captured_us = CAPTURE_VIDEO.unpack_from(body)[3]
@@ -409,6 +402,10 @@ class Capture:
                                    captured_us=captured_us)
                 else:
                     self.on_record(self, head, bytes(body))
+        except TimeoutError:
+            log.error("timed out waiting for tdcap capture pipe version %s handshake",
+                      CAPTURE_PIPE_VERSION)
+            self.proc.kill()
         except (EOFError, OSError):
             pass
         except ValueError:
