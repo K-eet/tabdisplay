@@ -429,6 +429,19 @@ class HardwareHelpersTest(unittest.TestCase):
         self.assertEqual(status, "fail")
         self.assertIn("embedded: fail (stayed visible)", note)
 
+    def test_skipping_embedded_readiness_preserves_overlay_failure(self):
+        with TemporaryDirectory() as root:
+            ctx = hw.CheckSession(hw.CHECKS[3], Path(root), "tablet", FakeRunner(),
+                                  Mock(side_effect=["", "", "", "f overlay stayed visible", "s"]), None)
+            with patch.object(ctx, "daemon", side_effect=[
+                nullcontext(Path(mode + ".log")) for mode in ("overlay", "embedded")
+            ]), patch.object(hw, "wait_stream"), patch.object(hw, "read_log", return_value=""), \
+                    patch.object(hw, "restart_app"):
+                outcome = hw.run_check(ctx)
+            self.assertEqual(outcome.status, "fail")
+            self.assertIn("overlay: fail (overlay stayed visible)", outcome.note)
+            self.assertIn("embedded: skip", outcome.note)
+
     def test_x264_checks_require_backend_capture_and_decoder_evidence(self):
         ctx = Mock(spec=hw.CheckSession)
         log = Path("daemon.log")

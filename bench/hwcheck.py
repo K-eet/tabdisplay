@@ -802,18 +802,27 @@ def check_codecs_dmabuf(ctx):
 def check_cursor(ctx):
     notes, statuses = [], []
     for mode in ("overlay", "embedded"):
-        with ctx.daemon(mode, "--cursor", mode, trace="cursor") as log:
-            wait_stream(ctx, log)
-            ctx.ready(f"{mode}: Move the cursor over light and dark content. Inspect transparent edges and click alignment.")
-            ctx.ready("Move the cursor off the tablet so it is hidden. Leave the mouse still.")
-            offset = len(read_log(log))
-            restart_app(ctx, f"{mode}-hidden-reconnect")
-            wait_stream(ctx, log, offset)
-            ctx.ready("Check the cursor is still hidden after reconnect. Move it back in and out to verify show/hide.")
-            status, note = ctx.judge(f"{mode}: Were alpha, hotspot, visibility, and the hidden reconnect correct?")
+        try:
+            status, note = check_cursor_mode(ctx, mode)
+        except CheckSkipped as exc:
+            if "fail" not in statuses:
+                raise
+            status, note = "skip", str(exc)
         statuses.append(status)
         notes.append(f"{mode}: {status}" + (f" ({note})" if note else ""))
     return next(status for status in ("fail", "skip", "pass") if status in statuses), "; ".join(notes)
+
+
+def check_cursor_mode(ctx, mode):
+    with ctx.daemon(mode, "--cursor", mode, trace="cursor") as log:
+        wait_stream(ctx, log)
+        ctx.ready(f"{mode}: Move the cursor over light and dark content. Inspect transparent edges and click alignment.")
+        ctx.ready("Move the cursor off the tablet so it is hidden. Leave the mouse still.")
+        offset = len(read_log(log))
+        restart_app(ctx, f"{mode}-hidden-reconnect")
+        wait_stream(ctx, log, offset)
+        ctx.ready("Check the cursor is still hidden after reconnect. Move it back in and out to verify show/hide.")
+        return ctx.judge(f"{mode}: Were alpha, hotspot, visibility, and the hidden reconnect correct?")
 
 
 def check_reconnect(ctx):
