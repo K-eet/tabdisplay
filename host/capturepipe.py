@@ -1,4 +1,6 @@
 """The startup handshake for tdcap's internal capture pipe."""
+import errno
+import math
 import os
 import select
 import struct
@@ -16,13 +18,23 @@ HEADER = struct.Struct("<cI")
 def read_capture_backend(stream):
     deadline = time.monotonic() + HANDSHAKE_TIMEOUT_S
     fd = stream.fileno()
+    poller = select.poll()
+    poller.register(fd, select.POLLIN)
 
     def read_exact(size):
         data = bytearray()
         while len(data) < size:
             remaining = deadline - time.monotonic()
-            if remaining <= 0 or not select.select([fd], [], [], remaining)[0]:
+            if remaining <= 0:
                 raise TimeoutError
+            events = poller.poll(math.ceil(remaining * 1000))
+            if not events:
+                raise TimeoutError
+            flags = events[0][1]
+            if flags & select.POLLNVAL:
+                raise OSError(errno.EBADF, "invalid tdcap pipe descriptor")
+            if flags & select.POLLERR:
+                raise OSError(errno.EIO, "tdcap pipe poll error")
             chunk = os.read(fd, size - len(data))
             if not chunk:
                 raise EOFError

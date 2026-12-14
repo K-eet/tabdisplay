@@ -299,6 +299,8 @@ def validate_encoder_size(encoder, size):
 class Capture:
     """A mutter virtual monitor and the tdcap process encoding it."""
 
+    EXIT_TIMEOUT_S = 1
+
     def __init__(self, bus, args, width, height, layout, on_record, on_exit, *, codec):
         self.bus = bus
         self.args = args
@@ -312,6 +314,8 @@ class Capture:
         self.proc = None
         self.stopped = False
         self._cmd_lock = threading.Lock()
+        self._reap_lock = threading.Lock()
+        self._reaping_in_background = False
 
     def _call(self, path, iface, method, params=None, reply=None):
         return self.bus.call_sync(SC, path, iface, method, params,
@@ -366,13 +370,19 @@ class Capture:
         log.info("starting %s", " ".join(cmd))
         self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE,
                                      stdout=subprocess.PIPE, bufsize=0)
-        threading.Thread(target=self._pump, name="tdcap-out",
-                         daemon=True).start()
+        try:
+            os.set_blocking(self.proc.stdin.fileno(), False)
+            threading.Thread(target=self._pump, name="tdcap-out",
+                             daemon=True).start()
+        except Exception:
+            self.proc.stdout.close()
+            raise
         self.layout.wait_and_apply()
 
     def _pump(self):
         out = self.proc.stdout
         version_seen = False
+        failed = True
         try:
             backend = read_capture_backend(out)
             version_seen = True
@@ -402,22 +412,52 @@ class Capture:
                                    captured_us=captured_us)
                 else:
                     self.on_record(self, head, bytes(body))
+            failed = False
         except TimeoutError:
-            log.error("timed out waiting for tdcap capture pipe version %s handshake",
-                      CAPTURE_PIPE_VERSION)
-            self.proc.kill()
-        except (EOFError, OSError):
-            pass
+            if not self.stopped:
+                if version_seen:
+                    log.exception("tdcap stream timed out")
+                else:
+                    log.error("timed out waiting for tdcap capture pipe version %s handshake",
+                              CAPTURE_PIPE_VERSION)
+        except (EOFError, OSError) as exc:
+            if not self.stopped:
+                if version_seen:
+                    log.error("tdcap data stream failed: %s", str(exc) or "truncated record")
+                else:
+                    log.error("tdcap closed before negotiating capture pipe version %s: %s",
+                              CAPTURE_PIPE_VERSION, str(exc) or "unexpected EOF")
         except ValueError:
             log.error("incompatible or malformed tdcap stream (expected capture pipe version %s); "
                       "update tabdisplayd and tdcap together", CAPTURE_PIPE_VERSION)
-            self.proc.kill()
-        code = self.proc.wait()
+        except Exception:
+            log.exception("tdcap output pump failed")
+        finally:
+            code = self._reap_helper(kill=failed and not self.stopped)
+            out.close()
         if not self.stopped:
-            if not version_seen:
-                log.warning("tdcap closed before negotiating capture pipe version %s", CAPTURE_PIPE_VERSION)
-            log.warning("tdcap exited with status %s", code)
+            if code is not None:
+                log.warning("tdcap exited with status %s", code)
             self.on_exit(self)
+
+    def _reap_helper(self, *, kill=False):
+        proc = self.proc
+        with self._reap_lock:
+            if self._reaping_in_background:
+                return proc.poll()
+            if not kill:
+                try:
+                    return proc.wait(timeout=self.EXIT_TIMEOUT_S)
+                except subprocess.TimeoutExpired:
+                    log.warning("tdcap did not exit promptly; killing it")
+            proc.kill()
+            try:
+                return proc.wait(timeout=self.EXIT_TIMEOUT_S)
+            except subprocess.TimeoutExpired:
+                log.error("tdcap did not exit after SIGKILL; reaping it in the background")
+                self._reaping_in_background = True
+                threading.Thread(target=proc.wait, name="tdcap-reap", daemon=True).start()
+                return None
 
     def command(self, word):
         with self._cmd_lock:
@@ -433,10 +473,7 @@ class Capture:
                 self.proc.stdin.close()
             except OSError:
                 pass
-            try:
-                self.proc.wait(timeout=1)
-            except subprocess.TimeoutExpired:
-                self.proc.kill()
+            self._reap_helper()
         if self.session is not None:
             try:
                 self._call(self.session, SC + ".Session", "Stop")
@@ -832,7 +869,10 @@ class Daemon:
             self.pending_input_dpi = None
             devices, self.input = self.input, None
             if devices is not None:
-                devices.close()
+                try:
+                    devices.close()
+                except OSError:
+                    log.exception("could not close virtual input devices")
             with self.ack_cond:
                 capture, self.capture = self.capture, None
                 client, self.client = self.client, None
@@ -843,7 +883,10 @@ class Daemon:
                     client.shutdown(socket.SHUT_RDWR)
                 except OSError:
                     pass
-                client.close()
+                try:
+                    client.close()
+                except OSError:
+                    log.exception("could not close tablet connection")
             if capture is not None:
                 log.info("removing the virtual monitor (%s)", why)
                 capture.stop()

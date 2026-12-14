@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import shlex
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -15,6 +16,17 @@ PKGS = ("libpipewire-0.3", "libavcodec", "libavfilter", "libavutil", "libdrm")
 
 
 class ReadCaptureTest(unittest.TestCase):
+    def test_readcap_reports_truncated_media_instead_of_success(self):
+        preamble = b"E\x06\x00\x00\x00" b"2:x264"
+        for media, error in ((b"V", b"truncated tdcap record header"),
+                             (struct.pack("<cI", b"P", 9) + b"\0", b"truncated tdcap record body"),
+                             (struct.pack("<cI", b"V", 1) + b"\0", b"short tdcap video record")):
+            with self.subTest(media=media):
+                reader = subprocess.run([sys.executable, ROOT / "bench/readcap.py"],
+                                        input=preamble + media, capture_output=True, timeout=3)
+                self.assertEqual(reader.returncode, 1)
+                self.assertEqual(reader.stderr.strip(), error)
+
     def test_readcap_times_out_before_opening_dump_on_silent_or_partial_handshake(self):
         preamble = b"E\x06\x00\x00\x00" b"2:x264"
         script = ("import runpy, sys; from pathlib import Path; "

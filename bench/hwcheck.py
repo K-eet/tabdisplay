@@ -527,6 +527,9 @@ class HeldVideoPipe:
     def fileno(self):
         return self.pipe.fileno()
 
+    def close(self):
+        self.pipe.close()
+
     def read(self, size):
         if self.held:
             self.release.wait()

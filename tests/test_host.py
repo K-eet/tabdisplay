@@ -1,5 +1,7 @@
 """Tests for host/tabdisplayd.py that need neither a tablet nor mutter."""
+import fcntl
 import os
+import resource
 import signal
 import socket
 import struct
@@ -11,7 +13,7 @@ from contextlib import contextmanager, redirect_stderr
 from io import StringIO
 from tempfile import TemporaryDirectory, TemporaryFile
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "host"))
 import tabdisplayd as td  # noqa: E402
@@ -246,6 +248,7 @@ class DaemonTest(unittest.TestCase):
         with patch.object(td.Capture, "_call",
                           side_effect=lambda _path, _iface, method, *_: replies.get(method)), \
                 patch.object(td.subprocess, "Popen", side_effect=procs) as popen, \
+                patch.object(td.os, "set_blocking"), \
                 patch.object(td.threading, "Thread"), patch.object(td.threading, "Timer"):
             yield daemon, connect, popen
 
@@ -293,7 +296,7 @@ class DaemonTest(unittest.TestCase):
             with self.subTest(stream=stream):
                 capture = td.Capture(None, None, 128, 96, None, Mock(), Mock(), codec="h264")
                 child = Mock(stdout=self.capture_stdout(stream))
-                child.wait.side_effect = lambda: -9 if child.kill.called else self.fail("waited for a live helper")
+                child.wait.side_effect = lambda *, timeout: -9 if child.kill.called else self.fail("waited for a live helper")
                 capture.proc = child
                 with self.assertLogs("tabdisplay", "ERROR") as logs:
                     capture._pump()
@@ -330,13 +333,141 @@ class DaemonTest(unittest.TestCase):
     def test_capture_handshake_shares_one_deadline_across_header_and_body(self):
         stream = Mock()
         stream.fileno.return_value = 3
+        poller = Mock()
+        poller.poll.side_effect = [[(3, capturepipe.select.POLLIN)], [(3, capturepipe.select.POLLIN)], []]
         with patch.object(capturepipe, "HANDSHAKE_TIMEOUT_S", 10), \
                 patch.object(capturepipe.time, "monotonic", side_effect=[100, 100, 104, 107]), \
-                patch.object(capturepipe.select, "select", side_effect=[([3], [], []), ([3], [], []), ([], [], [])]) as ready, \
+                patch.object(capturepipe.select, "poll", return_value=poller), \
                 patch.object(capturepipe.os, "read", side_effect=[b"E\x06", b"\0\0\0"]):
             with self.assertRaises(TimeoutError):
                 capturepipe.read_capture_backend(stream)
-        self.assertEqual([call.args[3] for call in ready.call_args_list], [10, 6, 3])
+        poller.register.assert_called_once_with(3, capturepipe.select.POLLIN)
+        self.assertEqual(poller.poll.call_args_list, [call(10000), call(6000), call(3000)])
+
+    def test_capture_handshake_accepts_a_real_high_fd(self):
+        if 0 <= resource.getrlimit(resource.RLIMIT_NOFILE)[0] <= 1024:
+            self.skipTest("descriptor limit does not allow a descriptor above select's range")
+        read_fd, write_fd = os.pipe()
+        try:
+            with os.fdopen(fcntl.fcntl(read_fd, fcntl.F_DUPFD, 1024), "rb", buffering=0) as pipe:
+                os.write(write_fd, td.pack_msg("E", b"2:vaapi") + b"next record")
+                self.assertEqual(capturepipe.read_capture_backend(pipe), b"vaapi")
+                self.assertEqual(pipe.read(11), b"next record")
+        finally:
+            os.close(read_fd)
+            os.close(write_fd)
+
+    def test_capture_handshake_rejects_oversized_encoder_header_without_reading_body(self):
+        read_fd, write_fd = os.pipe()
+        try:
+            with os.fdopen(read_fd, "rb", buffering=0) as pipe, \
+                    patch.object(capturepipe, "HANDSHAKE_TIMEOUT_S", 0.25):
+                os.write(write_fd, struct.pack("<cI", b"E", 100_000))
+                with patch.object(capturepipe.os, "read", wraps=os.read) as read:
+                    with self.assertRaises(ValueError):
+                        capturepipe.read_capture_backend(pipe)
+                read.assert_called_once_with(read_fd, 5)
+        finally:
+            os.close(write_fd)
+
+    def test_capture_pump_kills_helper_that_closes_stdout_but_stays_alive(self):
+        preamble = td.pack_msg("E", b"2:x264")
+        for prefix, diagnostic, records in (
+            (b"", "closed before negotiating capture pipe version 2", 0),
+            (preamble[:-1], "closed before negotiating capture pipe version 2", 0),
+            (preamble + b"V", "truncated record", 1),
+            (preamble, "did not exit promptly; killing it", 1),
+        ):
+            with self.subTest(prefix=prefix), subprocess.Popen(
+                [sys.executable, "-c", "import os, sys, time; os.write(1, bytes.fromhex(sys.argv[1])); "
+                 "os.close(1); time.sleep(60)", prefix.hex()],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0,
+            ) as child:
+                capture = td.Capture(None, None, 128, 96, None, Mock(), Mock(), codec="h264")
+                capture.proc = child
+                worker = threading.Thread(target=capture._pump, daemon=True)
+                try:
+                    with patch.object(capture, "EXIT_TIMEOUT_S", 0.25), \
+                            self.assertLogs("tabdisplay", "WARNING") as logs:
+                        worker.start()
+                        worker.join(3)
+                        self.assertFalse(worker.is_alive(), "capture pump waited for a live helper with no stdout")
+                    self.assertIn(diagnostic, "\n".join(logs.output))
+                    self.assertEqual(child.returncode, -signal.SIGKILL)
+                    self.assertTrue(child.stdout.closed)
+                    self.assertEqual(capture.on_record.call_count, records)
+                    capture.on_exit.assert_called_once_with(capture)
+                finally:
+                    if child.returncode is None:
+                        child.kill()
+                    worker.join(3)
+
+    def test_capture_stop_reaps_helper_even_without_output_pump(self):
+        with subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"],
+                              stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, bufsize=0) as child:
+            capture = td.Capture(None, None, 128, 96, None, Mock(), Mock(), codec="h264")
+            capture.proc = child
+            try:
+                with patch.object(capture, "EXIT_TIMEOUT_S", 0.25), self.assertLogs("tabdisplay", "WARNING"):
+                    capture.stop()
+                self.assertTrue(child.stdin.closed)
+                self.assertEqual(child.returncode, -signal.SIGKILL)
+            finally:
+                if child.returncode is None:
+                    child.kill()
+
+    def test_capture_command_drops_request_when_helper_stops_reading_stdin(self):
+        args = td.build_parser().parse_args(["--no-input"])
+        set_blocking = os.set_blocking
+        with subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"],
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0) as child:
+            try:
+                with self.capture_handshake(args, child) as (daemon, connect, _), \
+                        patch.object(td.os, "set_blocking", wraps=set_blocking):
+                    connect(3, 0)
+                    fd = child.stdin.fileno()
+                    self.assertFalse(os.get_blocking(fd))
+                    os.write(fd, b" " * fcntl.fcntl(fd, fcntl.F_GETPIPE_SZ))
+                    daemon.capture.command("idr")
+            finally:
+                child.kill()
+
+    def test_pump_kills_helper_on_unexpected_record_callback_error(self):
+        preamble = td.pack_msg("E", b"2:x264")
+        with subprocess.Popen(
+            [sys.executable, "-c", "import os, sys; os.write(1, bytes.fromhex(sys.argv[1])); sys.stdin.read()",
+             preamble.hex()], stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0,
+        ) as child:
+            capture = td.Capture(None, None, 128, 96, None,
+                                 Mock(side_effect=RuntimeError("dispatch failed")), Mock(), codec="h264")
+            capture.proc = child
+            try:
+                with self.assertLogs("tabdisplay", "ERROR") as logs:
+                    capture._pump()
+                self.assertIn("tdcap output pump failed", "\n".join(logs.output))
+                self.assertTrue(child.stdout.closed)
+                self.assertEqual(child.returncode, -signal.SIGKILL)
+                capture.on_exit.assert_called_once_with(capture)
+            finally:
+                if child.returncode is None:
+                    child.kill()
+
+    def test_teardown_stops_helper_when_client_or_input_close_fails(self):
+        args = td.build_parser().parse_args(["--no-input"])
+        with patch.object(td.Gio, "bus_get_sync", return_value=Mock()), patch.object(td, "Scrubber"):
+            daemon = td.Daemon(args)
+        daemon.input = Mock()
+        daemon.input.close.side_effect = OSError("uinput close failed")
+        daemon.client = Mock()
+        daemon.client.close.side_effect = OSError("socket close failed")
+        capture = daemon.capture = Mock()
+        with self.assertLogs("tabdisplay", "ERROR") as logs:
+            daemon.teardown("test")
+        self.assertIn("could not close virtual input devices", "\n".join(logs.output))
+        self.assertIn("could not close tablet connection", "\n".join(logs.output))
+        capture.stop.assert_called_once_with()
+        self.assertIsNone(daemon.capture)
+        self.assertIsNone(daemon.client)
 
     def test_forced_x264_starts_h264_when_tablet_offers_both_codecs(self):
         args = td.build_parser().parse_args(["--no-input", "--encoder", "x264"])
@@ -534,10 +665,14 @@ class DaemonTest(unittest.TestCase):
         capture.proc.wait.return_value = 0
         daemon.capture = capture
 
+        pumped = False
+
         def read(conn):
+            nonlocal pumped
             if conn.settimeout.call_count == 1:
                 return "H", hello()
-            if capture.proc.stdout.tell() == 0:
+            if not pumped:
+                pumped = True
                 capture._pump()
             ts = next(acks, None)
             if ts is None:

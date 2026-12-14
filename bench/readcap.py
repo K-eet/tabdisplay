@@ -18,6 +18,8 @@ except TimeoutError:
     sys.exit(f"timed out waiting for tdcap capture pipe version {CAPTURE_PIPE_VERSION} handshake")
 except (EOFError, ValueError):
     sys.exit(f"incompatible tdcap stream (expected capture pipe version {CAPTURE_PIPE_VERSION})")
+except OSError as exc:
+    sys.exit(f"could not read tdcap capture pipe handshake: {exc}")
 dump = open(sys.argv[1], "wb") if len(sys.argv) > 1 else None
 n = size = 0
 spent = []
@@ -27,11 +29,17 @@ prev = None
 t0 = time.monotonic()
 while True:
     head = inp.read(5)
-    if len(head) < 5:
+    if not head:
         break
+    if len(head) < 5:
+        sys.exit("truncated tdcap record header")
     kind, ln = chr(head[0]), struct.unpack("<I", head[1:])[0]
     body = inp.read(ln)
+    if len(body) != ln:
+        sys.exit("truncated tdcap record body")
     if kind == "V":
+        if len(body) < 21:
+            sys.exit("short tdcap video record")
         ts, sp, flags, _ = struct.unpack_from("<QIBQ", body)
         n += 1
         if prev is not None:
