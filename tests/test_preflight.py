@@ -101,7 +101,7 @@ class PreflightTests(unittest.TestCase):
         self.probe.sockets.add(Path("/run/user/1000/pipewire-0"))
         self.assert_status(pf.check_pipewire, pf.Status.PASS, "socket")
 
-    def test_vaapi_checks_each_render_node_for_h264_and_hevc_encode(self):
+    def test_secondary_vaapi_encoders_warn_when_default_is_unavailable(self):
         first, second = "/dev/dri/renderD128", "/dev/dri/renderD129"
         self.probe.nodes = [first, second]
         self.probe.tools.add("vainfo")
@@ -110,7 +110,18 @@ class PreflightTests(unittest.TestCase):
             0, "    VAProfileH264Main : VAEntrypointEncSlice\n"
                "    VAProfileHEVCMain : VAEntrypointEncSliceLP\n",
         )
-        self.assert_status(pf.check_encoder, pf.Status.PASS, f"H.264 and HEVC encode on {second}")
+        result = self.assert_status(pf.check_encoder, pf.Status.WARN, f"H.264 and HEVC encode on {second}")
+        self.assertIn(f"tdcap uses {first}", result.hint)
+
+    def test_default_vaapi_encoder_passes_even_if_listed_after_secondary(self):
+        first, second = "/dev/dri/renderD128", "/dev/dri/renderD129"
+        self.probe.nodes = [second, first]
+        self.probe.tools.add("vainfo")
+        for node in self.probe.nodes:
+            self.probe.commands["vainfo", "--display", "drm", "--device", node] = (
+                0, "    VAProfileH264Main : VAEntrypointEncSlice\n"
+            )
+        self.assert_status(pf.check_encoder, pf.Status.PASS, f"H.264 encode on {first}")
 
     def test_hevc_only_points_out_the_daemon_default(self):
         node = "/dev/dri/renderD128"

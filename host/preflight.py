@@ -84,6 +84,7 @@ BUILD_TOOLS = ("gcc", "make", "pkg-config")
 BUILD_LIBRARIES = ("libpipewire-0.3", "libavcodec", "libavfilter", "libavutil", "libdrm")
 X11_LIBRARIES = ("libX11.so.6", "libXfixes.so.3")
 RENDER_NODES = "/dev/dri/renderD*"
+DEFAULT_RENDER_NODE = "/dev/dri/renderD128"
 USB_DEBUGGING = "Plug in the tablet, enable USB debugging, and accept the authorization prompt."
 
 
@@ -140,17 +141,16 @@ def check_encoder(probe: SystemProbe) -> CheckResult:
         unavailable = "vainfo not found; VAAPI encode unverified."
     else:
         unavailable = "No VAAPI H.264 or HEVC encode support detected on the render nodes."
-        for node in nodes:
+        for node in sorted(nodes, key=lambda node: node != DEFAULT_RENDER_NODE):
             info = probe.run_cmd("vainfo", "--display", "drm", "--device", node)
             codecs = vaapi_codecs(info.stdout) if info.returncode == 0 else []
             if codecs:
-                notes = []
-                if node != "/dev/dri/renderD128":
-                    notes.append("The capture helper defaults to /dev/dri/renderD128.")
-                if "H.264" not in codecs:
-                    notes.append("The daemon defaults to H.264; select --codec hevc for HEVC.")
-                return CheckResult(name, Status.PASS, f"VAAPI {' and '.join(codecs)} encode on {node}.",
-                                   " ".join(notes))
+                detail = f"VAAPI {' and '.join(codecs)} encode on {node}."
+                if node != DEFAULT_RENDER_NODE:
+                    return CheckResult(name, Status.WARN, detail,
+                                       f"tdcap uses {DEFAULT_RENDER_NODE}, where encode support was not detected.")
+                hint = "The daemon defaults to H.264; select --codec hevc for HEVC." if "H.264" not in codecs else ""
+                return CheckResult(name, Status.PASS, detail, hint)
     if probe.which("ffmpeg"):
         result = probe.run_cmd("ffmpeg", "-hide_banner", "-encoders")
         if result.returncode == 0:
