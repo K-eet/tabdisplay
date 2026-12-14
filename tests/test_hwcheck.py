@@ -162,6 +162,19 @@ class ReportTest(unittest.TestCase):
             result = hw.run_check(ctx)
             self.assertEqual((result.status, result.detail), ("fail", "probe failed"))
 
+    def test_quit_prints_resume_command_with_original_selection_and_serial(self):
+        printed = []
+        with TemporaryDirectory() as root, patch.object(hw, "run_check", side_effect=hw.QuitRun):
+            output = Path(root) / "my results.json"
+            args = ["--output", str(output), "--artifacts-dir", root,
+                    "--only", "17,3", "--from", "1", "--serial", "test-tablet"]
+            self.assertEqual(hw.main(args, runner=FakeRunner(), say=printed.append), 130)
+            line = printed[-1]
+            self.assertTrue(line.startswith("Stopped. Resume with: "))
+            self.assertEqual(hw.shlex.split(line.removeprefix("Stopped. Resume with: ")),
+                             [hw.PYTHON, "bench/hwcheck.py", "--resume", str(output),
+                              "--only", "3,17", "--from", "1", "--serial", "test-tablet"])
+
 
 class HardwareHelpersTest(unittest.TestCase):
     def test_daemon_uses_layout_file_inside_check_artifacts(self):

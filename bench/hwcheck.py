@@ -984,10 +984,21 @@ def parse_args(argv):
     paths.add_argument("--resume", type=Path, help="Continue updating an existing results JSON")
     parser.add_argument("--artifacts-dir", type=Path, help="Directory for logs and screenshots")
     parser.add_argument("--only", type=check_numbers, help="Comma-separated check numbers, e.g. 1,3,17")
-    parser.add_argument("--from", dest="first", type=check_number, default=1, help="Start at this check number")
+    parser.add_argument("--from", dest="first", type=check_number, help="Start at this check number")
     parser.add_argument("--serial", help="ADB serial; defaults to the only authorized device")
     parser.add_argument("--list", action="store_true", help="List checks without running anything")
     return parser.parse_args(argv)
+
+
+def resume_command(output, args):
+    command = [PYTHON, "bench/hwcheck.py", "--resume", str(output)]
+    if args.only is not None:
+        command += ["--only", ",".join(map(str, sorted(args.only)))]
+    if args.first is not None:
+        command += ["--from", str(args.first)]
+    if args.serial is not None:
+        command += ["--serial", args.serial]
+    return shlex.join(command)
 
 
 def list_checks(say):
@@ -1017,7 +1028,7 @@ def main(argv=None, runner=None, ask=input, say=print):
                 raise ValueError(f"{output} already exists; use --resume to continue")
             artifacts = args.artifacts_dir or Path(f"hwcheck-artifacts-{stamp}")
             report = RunReport({}, str(artifacts.resolve()))
-        selected = selected_checks(args.only, args.first, report.outcomes)
+        selected = selected_checks(args.only, args.first or 1, report.outcomes)
         if not selected:
             say("No pending checks selected.")
             return 0
@@ -1044,7 +1055,7 @@ def main(argv=None, runner=None, ask=input, say=print):
                 report.save(output)
                 say(f"[{outcome.status.upper()}] {outcome.detail}")
     except (QuitRun, KeyboardInterrupt, EOFError):
-        say(f"Stopped. Resume with: {PYTHON} bench/hwcheck.py --resume {output}")
+        say(f"Stopped. Resume with: {resume_command(output, args)}")
         return 130
     except (OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired) as exc:
         say(f"Cannot run hardware checks: {exc}")
