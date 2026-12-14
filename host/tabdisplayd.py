@@ -159,10 +159,12 @@ class Layout:
                                if not Layout._virtual(m[0])))
 
     def wait_and_apply(self, timeout=5.0):
+        self.virtual_spec = self.virtual_rect = None
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             serial, monitors, logical, _ = self._state()
             if any(self._virtual(m[0]) for lm in logical for m in lm[5]):
+                self._note_rect(monitors, logical)
                 if self._apply(serial, monitors, logical):
                     return True
             time.sleep(0.1)
@@ -211,8 +213,8 @@ class Layout:
         finally:
             self.applying = False
             self.settled = True
-        return True
         self.refresh_rect()
+        return True
 
     def _save(self, data):
         os.makedirs(os.path.dirname(self.path), exist_ok=True)

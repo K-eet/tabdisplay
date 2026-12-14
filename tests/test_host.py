@@ -88,6 +88,33 @@ class LayoutKeyTest(unittest.TestCase):
         bus.call_sync.assert_not_called()
         self.assertFalse(layout.settled)
 
+    def test_startup_refreshes_virtual_rect_after_applying(self):
+        layout = td.Layout(Mock(), None, 1.75)
+        layout._load = Mock(return_value={})
+        spec = ("Meta-0", "vendor", "product", "new-serial")
+        modes = [("mode", 1280, 800, 60, 1.0, [1.0, 2.0], {"is-current": True})]
+        monitors = [(spec, modes, {})]
+        layout._state = Mock(side_effect=[
+            (1, monitors, [(0, 0, 1.0, 0, True, [spec], {})], {}),
+            (2, monitors, [(0, 0, 2.0, 0, True, [spec], {})], {}),
+        ])
+        self.assertTrue(layout.wait_and_apply())
+        self.assertEqual(layout.virtual_spec, ["vendor", "product", "new-serial"])
+        self.assertEqual(layout.virtual_rect, (0, 0, 640, 400))
+
+    def test_startup_keeps_virtual_identity_if_modes_never_settle(self):
+        layout = td.Layout(Mock(), None, 1.75)
+        layout._load = Mock(return_value={})
+        layout.virtual_spec = ["vendor", "product", "old-serial"]
+        spec = ("Meta-0", "vendor", "product", "new-serial")
+        layout._state = Mock(return_value=(
+            1, [(spec, [], {})], [(0, 0, 1.0, 0, True, [spec], {})], {}))
+        with patch.object(td.time, "monotonic", side_effect=[0, 0, 6]), \
+                patch.object(td.time, "sleep"):
+            self.assertFalse(layout.wait_and_apply())
+        self.assertEqual(layout.virtual_spec, ["vendor", "product", "new-serial"])
+        self.assertFalse(layout.settled)
+
 
 class DaemonTest(unittest.TestCase):
     def test_size_override_must_match_client_dimension_limits(self):
