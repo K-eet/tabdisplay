@@ -122,12 +122,13 @@ monitor. Run `/usr/bin/python3 bench/inputwatch.py meta` on the host (replace
 `meta` if needed to match the monitor's connector, model, or manufacturer),
 then touch and draw on the tablet.
 
-## Wire protocol (v4)
+## Wire protocol (v5)
 
 Both directions: `[u8 type][u32 LE length][payload]`. The message catalogue is
 in the docstring of `host/tabdisplayd.py`; video, pointer and sprite records
-are defined in `host/tdcap.c`. Daemon and app must be the same version; a
-mismatch is refused at the hello.
+are defined in `host/tdcap.c`. Payloads are limited to 8 MiB in either
+direction. Daemon and app must be the same version; a mismatch is refused
+at the hello.
 
 For a wire change, bump `VERSION` in `host/tabdisplayd.py` and `Wire.java`,
 rebuild the daemon and app together, then reinstall the APK.

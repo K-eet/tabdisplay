@@ -87,7 +87,7 @@ public class DisplayActivity extends Activity implements SurfaceHolder.Callback 
     private Bitmap ptrSprite;
     private boolean ptrSpriteChanged;
     private boolean ptrUpdateQueued;
-    private volatile float streamToView = 1f;
+    private int streamWidth, streamHeight;   // UI thread
 
     // Input forwarding (UI thread), and the link to send it on.
     // Socket writes are not allowed on the UI thread, where input arrives.
@@ -119,6 +119,9 @@ public class DisplayActivity extends Activity implements SurfaceHolder.Callback 
 
         video = new SurfaceView(this);
         video.getHolder().addCallback(this);
+        video.addOnLayoutChangeListener((v, l, t, r, b, oldL, oldT, oldR, oldB) -> {
+            if (r - l != oldR - oldL || b - t != oldB - oldT) refreshPointer();
+        });
         root.addView(video, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT));
@@ -204,6 +207,7 @@ public class DisplayActivity extends Activity implements SurfaceHolder.Callback 
     @Override
     public void surfaceChanged(SurfaceHolder holder, int format, int w, int h) {
         Log.i(TAG, "surface " + w + "x" + h);
+        refreshPointer();
     }
 
     @Override
@@ -364,6 +368,16 @@ public class DisplayActivity extends Activity implements SurfaceHolder.Callback 
     // Pointer overlay
     // ------------------------------------------------------------------
 
+    private void refreshPointer() {
+        synchronized (pointerLock) {
+            queuePointerUpdate();
+        }
+    }
+
+    static float pointerScale(int viewSize, int streamSize) {
+        return viewSize > 0 && streamSize > 0 ? (float) viewSize / streamSize : 1f;
+    }
+
     private void queuePointerUpdate() {
         // Caller holds pointerLock. One pending runnable is enough: it
         // applies whatever is newest when it runs.
@@ -386,16 +400,17 @@ public class DisplayActivity extends Activity implements SurfaceHolder.Callback 
                 ptrSpriteChanged = false;
             }
         }
-        float k = streamToView;
+        float sx = pointerScale(video.getWidth(), streamWidth);
+        float sy = pointerScale(video.getHeight(), streamHeight);
         if (sprite != null) {
             pointer.setImageBitmap(sprite);
             pointer.setPivotX(0);
             pointer.setPivotY(0);
-            pointer.setScaleX(k);
-            pointer.setScaleY(k);
         }
-        pointer.setTranslationX(x * k);
-        pointer.setTranslationY(y * k);
+        pointer.setScaleX(sx);
+        pointer.setScaleY(sy);
+        pointer.setTranslationX(x * sx);
+        pointer.setTranslationY(y * sy);
         int want = visible && status.getVisibility() != View.VISIBLE
                 ? View.VISIBLE : View.GONE;
         if (pointer.getVisibility() != want) pointer.setVisibility(want);
@@ -488,12 +503,15 @@ public class DisplayActivity extends Activity implements SurfaceHolder.Callback 
                 }
                 Log.i(TAG, "connected: " + width + "x" + height
                         + (codec == 1 ? " HEVC" : " H.264"));
+                Thread owner = Thread.currentThread();
                 ui.post(() -> {
+                    if (linkThread != owner) return;
                     // The buffer is the stream's size; if the view differs
                     // the compositor scales, and the pointer follows.
+                    streamWidth = width;
+                    streamHeight = height;
                     video.getHolder().setFixedSize(width, height);
-                    streamToView = video.getWidth() > 0
-                            ? (float) video.getWidth() / width : 1f;
+                    refreshPointer();
                 });
 
                 codecThread = new HandlerThread("codec");
@@ -541,7 +559,7 @@ public class DisplayActivity extends Activity implements SurfaceHolder.Callback 
             String mime = codec == 1 ? MediaFormat.MIMETYPE_VIDEO_HEVC
                     : MediaFormat.MIMETYPE_VIDEO_AVC;
             MediaFormat fmt = MediaFormat.createVideoFormat(mime, width, height);
-            fmt.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 4 * 1024 * 1024);
+            fmt.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, Wire.MAX_VIDEO_INPUT);
             // Ask for frames out as soon as they are decodable, at the
             // highest clock the SoC offers. The vendor keys are Qualcomm's
             // spelling of the same request; unknown keys are ignored.

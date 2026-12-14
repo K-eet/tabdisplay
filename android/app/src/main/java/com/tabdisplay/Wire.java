@@ -13,11 +13,12 @@ import java.nio.ByteOrder;
  */
 final class Wire {
 
-    static final int VERSION = 4;
-    /** Largest message accepted; also sizes the decoder's input buffers. */
+    static final int VERSION = 5;
+    /** Largest payload accepted in either direction. */
     static final int MAX_MSG = 8 * 1024 * 1024;
     /** Bytes of header in front of the access unit in a 'V' message. */
     static final int VIDEO_HEADER = 13;
+    static final int MAX_VIDEO_INPUT = MAX_MSG - VIDEO_HEADER;
 
     static final int CODEC_H264 = 1;
     static final int CODEC_HEVC = 2;
@@ -53,7 +54,7 @@ final class Wire {
             throw new IOException("bad message length " + length);
         }
         if (length > buf.length) {
-            buf = new byte[Math.max(length, buf.length * 2)];
+            buf = new byte[Math.max(length, Math.min(MAX_MSG, buf.length * 2))];
         }
         try {
             in.readFully(buf, 0, length);

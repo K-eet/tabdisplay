@@ -78,6 +78,13 @@ public class WireTest {
     }
 
     @Test
+    public void largestVideoPayloadFitsTheRequestedDecoderInput() throws IOException {
+        Wire w = new Wire(new ByteArrayInputStream(msg('V', new byte[Wire.MAX_MSG])));
+        assertTrue(w.next());
+        assertEquals(Wire.MAX_VIDEO_INPUT, w.length() - Wire.VIDEO_HEADER);
+    }
+
+    @Test
     public void rejectsOversizedLength() {
         ByteBuffer b = ByteBuffer.allocate(5).order(ByteOrder.LITTLE_ENDIAN);
         b.put((byte) 'V').putInt(Wire.MAX_MSG + 1);

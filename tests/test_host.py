@@ -1,4 +1,6 @@
 """Tests for host/tabdisplayd.py that need neither a tablet nor mutter."""
+from contextlib import nullcontext
+
 import os
 import socket
 import struct
@@ -38,12 +40,23 @@ class WireTest(unittest.TestCase):
     def test_oversized_length_is_rejected_before_reading_it(self):
         a, b = socket.socketpair()
         try:
-            a.sendall(b"V" + struct.pack("<I", (64 << 20) + 1))
+            a.sendall(b"V" + struct.pack("<I", td.MAX_MSG + 1))
             with self.assertRaises(ConnectionError):
                 td.read_msg(b)
         finally:
             a.close()
             b.close()
+
+    def test_oversized_encoder_record_disconnects_instead_of_breaking_gop(self):
+        daemon = td.Daemon.__new__(td.Daemon)
+        daemon.lock = nullcontext()
+        daemon.client = object()
+        dropped = []
+        daemon.drop_client = lambda client, why: dropped.append((client, why))
+        daemon.send = lambda *_: self.fail("oversized record sent")
+        daemon.on_record(b"V", bytes(td.MAX_MSG + 1))
+        self.assertEqual(dropped, [
+            (daemon.client, "encoder record exceeds the wire limit")])
 
 
 class HelloTest(unittest.TestCase):

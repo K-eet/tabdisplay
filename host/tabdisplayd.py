@@ -47,7 +47,8 @@ from gi.repository import Gio, GLib
 import inputdev
 from scrub import Scrubber
 
-VERSION = 4
+VERSION = 5
+MAX_MSG = 8 << 20
 HERE = os.path.dirname(os.path.abspath(__file__))
 APP = "com.tabdisplay"
 ACTIVITY = APP + "/.DisplayActivity"
@@ -73,7 +74,7 @@ def recv_exact(sock, n):
 def read_msg(sock):
     head = recv_exact(sock, 5)
     kind, length = chr(head[0]), struct.unpack("<I", head[1:])[0]
-    if length > 64 << 20:
+    if length > MAX_MSG:
         raise ConnectionError("oversized message")
     return kind, recv_exact(sock, length) if length else b""
 
@@ -452,6 +453,11 @@ class Daemon:
     # -- records from tdcap (tdcap-out thread) ------------------------------
 
     def on_record(self, head, body):
+        if len(body) > MAX_MSG:
+            with self.lock:
+                if self.client is not None:
+                    self.drop_client(self.client, "encoder record exceeds the wire limit")
+            return
         kind = head[:1]
         if kind == b"S":
             self.sprite = head + body
@@ -530,7 +536,7 @@ class Daemon:
                 record = fh.read()
         except OSError:
             return None
-        if (len(record) > 21 and record[:1] == b"S" and
+        if (21 < len(record) <= MAX_MSG + 5 and record[:1] == b"S" and
                 struct.unpack_from("<I", record, 1)[0] == len(record) - 5):
             return record
         return None
