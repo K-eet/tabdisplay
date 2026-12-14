@@ -241,7 +241,12 @@ class DaemonTest(unittest.TestCase):
                 patch.object(td.threading, "Thread"), patch.object(td.threading, "Timer"):
             connect(3, 1)
             retired = daemon.capture
-            connect(1, 0)
+            with self.assertLogs("tabdisplay", "INFO") as logs:
+                connect(1, 0)
+            self.assertIn(
+                "INFO:tabdisplay:tablet connected: 2560x1600, 244 dpi; "
+                "selected codec h264 (requested hevc, tablet mask 0x1)",
+                logs.output)
             self.assertTrue(retired.stopped)
             hevc_proc.stdin.close.assert_called_once()
             active = daemon.capture
