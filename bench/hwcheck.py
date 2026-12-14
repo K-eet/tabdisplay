@@ -357,6 +357,7 @@ class CheckSession:
         self.measurements = {}
         self.facts = facts
         self.daemon_logs = {}
+        self.build_install_succeeded = False
 
     def ready(self, prompt):
         response = self.ask(prompt + " [Enter when ready, s skip, q quit] ").strip().lower()
@@ -933,6 +934,7 @@ def check_install(ctx):
         success(ctx.command(name, *args, cwd=cwd, timeout=600), f"{name} failed")
     apk = ROOT / "android/app/build/outputs/apk/debug/app-debug.apk"
     success(ctx.adb("apk-install", "install", "-r", str(apk), timeout=120), "APK installation failed")
+    ctx.build_install_succeeded = True
     with ctx.daemon() as log:
         wait_stream(ctx, log)
     return "Built the host and APK, installed the APK, and saw the rebuilt pair stream."
@@ -1363,7 +1365,7 @@ def main(argv=None, runner=None, ask=input, say=print):
                 report.record(outcome)
                 report.save(output)
                 say(f"[{outcome.status.upper()}] {outcome.detail}")
-                if spec == prerequisite and outcome.status != "pass":
+                if spec == prerequisite and not ctx.build_install_succeeded:
                     say("Remaining checks did not run because the build/install prerequisite did not pass.")
                     prerequisite_failed = True
                     break

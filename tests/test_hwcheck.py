@@ -301,6 +301,7 @@ class ReportTest(unittest.TestCase):
                 def install(ctx):
                     self.assertTrue(any("replaces the installed APK" in line for line in printed))
                     called.append("install")
+                    ctx.build_install_succeeded = prerequisite_status == "pass"
                     return prerequisite_status, ""
 
                 specs = (hw.CheckSpec(1, "capture", "test", "capture", capture),
@@ -309,6 +310,31 @@ class ReportTest(unittest.TestCase):
                 with patch.object(hw, "CHECKS", specs):
                     self.assertEqual(hw.main(args, FakeRunner(), say=printed.append), int(prerequisite_status == "fail"))
                 self.assertEqual(called, ["install", "capture"] if prerequisite_status == "pass" else ["install"])
+
+    def test_default_playback_failure_does_not_block_checks_after_successful_install(self):
+        apk = hw.ROOT / "android/app/build/outputs/apk/debug/app-debug.apk"
+        runner = FakeRunner({
+            ("make", "-C", "host"): (0, b""),
+            ("./gradlew", "assembleDebug"): (0, b""),
+            ("adb", "-s", "tablet", "install", "-r", str(apk)): (0, b""),
+        })
+        capture = Mock(return_value="Forced x264 passed")
+        specs = (hw.CheckSpec(1, "forced-x264", "test", "forced x264", capture),
+                 hw.CheckSpec(2, "build-install-together", "test", "install", hw.check_install))
+        for requested, exit_code in (("1", 0), ("1,2", 1)):
+            with self.subTest(requested=requested), TemporaryDirectory() as root:
+                output = Path(root) / "results.json"
+                args = ["--output", str(output), "--artifacts-dir", root, "--only", requested,
+                        "--serial", "tablet"]
+                with patch.object(hw, "CHECKS", specs), \
+                        patch.object(hw.CheckSession, "daemon", return_value=nullcontext(Path("daemon.log"))), \
+                        patch.object(hw, "wait_stream", side_effect=OSError("Default playback failed")):
+                    self.assertEqual(hw.main(args, runner, say=lambda _: None), exit_code)
+                outcomes = hw.RunReport.load(output).outcomes
+                self.assertEqual([(outcome.id, outcome.status) for outcome in outcomes],
+                                 [("forced-x264", "pass"), ("build-install-together", "fail")])
+                self.assertEqual(outcomes[1].detail, "Default playback failed")
+        self.assertEqual(capture.call_count, 2)
 
     def test_service_restore_error_is_saved(self):
         with TemporaryDirectory() as root:
