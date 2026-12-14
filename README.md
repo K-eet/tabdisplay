@@ -84,6 +84,9 @@ in the docstring of `host/tabdisplayd.py`; video, pointer and sprite records
 are defined in `host/tdcap.c`. Daemon and app must be the same version; a
 mismatch is refused at the hello.
 
+For a wire change, bump `VERSION` in `host/tabdisplayd.py` and `Wire.java`,
+rebuild the daemon and app together, then reinstall the APK.
+
 The daemon listens on `127.0.0.1` only; the stream is unauthenticated.
 
 ## License
