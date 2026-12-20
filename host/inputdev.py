@@ -215,8 +215,11 @@ class Devices:
         self.pen.update(0, 0, 0, 0, 0, 0)
 
     def close(self):
-        self.touch.close()
-        self.pen.close()
+        for device in (self.touch, self.pen):
+            try:
+                device.close()
+            except OSError:
+                log.exception("could not close virtual input device")
 
 
 def map_to_monitor(spec):
