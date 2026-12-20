@@ -161,6 +161,12 @@ also requires at least 59 decoder-release ACKs per second in every complete
 window, allowing for frames in flight at the window boundaries. Tablet
 measurements and synthetic fake-client ACKs are stored separately.
 
+Known limitations of `bench/hwcheck.py`:
+- **Input observer target and liveness (check 8):** `bench/inputwatch.py` matches the first monitor whose connector, model, or manufacturer contains `meta` rather than binding to the virtual connector directly, and does not verify that the observer stays alive for the full exercise.
+- **Motion benchmark target (check 17):** `bench/motion.py` uses the same broad `meta` monitor substring match rather than proving attachment to the virtual connector before timing.
+- **Conditional Xwayland/XFixes repaint dependency (checks 6, 8, 10, 13, 14, 19, 20):** fresh-ACK verification uses the same Xwayland/XFixes scripted repaint path as check 4 when available.
+- **Resume capability and selection semantics:** capability groups detect host changes rather than acting as strict live requirements (auto H.264 can pass on VAAPI or x264), any pending check still runs check 11 first on an active run, and check 7 also requires a replacement-decoder ACK after replug.
+
 ### Build and unit tests
 
 Build and unit-test without a tablet or compositor, from the repo root:
